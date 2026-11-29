@@ -10,7 +10,7 @@
  */
 
 import type { PatternHooks } from "./base.js";
-import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
+import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { createScratchpad } from "./slot.js";
 
@@ -49,13 +49,13 @@ export class Loop<TState> implements Node<TState, TState> {
   }
 
   /** One child, `body`, run until `until` holds or `maxIterations` is reached. */
-  describe(): NodeDescription {
-    return nodeDescription(
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
+    return scope.self(
+      this,
       "loop",
       this.name ?? "Loop",
       { maxIterations: this.spec.maxIterations },
-      [childOf("body", this.spec.body)],
-      this,
+      [scope.child("body", this.spec.body)],
     );
   }
 
@@ -198,13 +198,13 @@ export class AccumulatingLoop<TState, TAcc> implements Node<TState, TAcc> {
   }
 
   /** One child, `body`, run until `until` holds or `maxIterations` is reached. */
-  describe(): NodeDescription {
-    return nodeDescription(
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
+    return scope.self(
+      this,
       "accumulating-loop",
       this.name ?? "AccumulatingLoop",
       { maxIterations: this.spec.maxIterations },
-      [childOf("body", this.spec.body)],
-      this,
+      [scope.child("body", this.spec.body)],
     );
   }
 

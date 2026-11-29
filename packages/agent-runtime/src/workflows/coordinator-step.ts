@@ -23,7 +23,7 @@ import type { ZodType } from "zod";
 import { createToolboxExecutor } from "../runner/toolbox-executor.js";
 import type { RunnerProtocol } from "../runner/types.js";
 import { AgentStep } from "./agent-step.js";
-import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
+import { type DescribeScope, type NodeDescription, jsonSchemaOf, rootScope } from "./describe.js";
 import type { NodeToolbox } from "./node-tool.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import type { ScratchpadReader } from "./slot.js";
@@ -117,14 +117,14 @@ export class CoordinatorStep<TIn, TOut> implements Node<TIn, TOut> {
   }
 
   /** Its team's members, each under its tool name: the subagents the model may call, in any order. */
-  describe(): NodeDescription {
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
     const { agent, team, output } = this.spec;
-    return nodeDescription(
+    return scope.self(
+      this,
       "coordinator",
       this.name ?? agent.role.name,
-      { agentName: agent.role.name, team: team.name, output },
-      Object.entries(team.members).map(([toolName, node]) => childOf(toolName, node)),
-      this,
+      { agentName: agent.role.name, team: team.name, outputSchema: jsonSchemaOf(output) },
+      scope.children(Object.entries(team.members).map(([key, node]) => ({ key, node }))),
     );
   }
 

@@ -336,6 +336,15 @@ export interface RunOptions {
  */
 export interface RunnerProtocol {
   /**
+   * True when `run` / `runStructured` / `stream` feed `options.messageHistory`
+   * to the model, so a run continues that conversation. Absent or false: the
+   * history is dropped (a coding-agent harness keeps its own session). A caller
+   * that needs the history (`Decision`'s in-session mode) reads this instead of
+   * checking the runner's class.
+   */
+  readonly carriesMessageHistory?: boolean;
+
+  /**
    * Execute an agent and return the final result.
    */
   run(agent: AgentLike, message: string, options?: RunOptions): Promise<RunResult>;

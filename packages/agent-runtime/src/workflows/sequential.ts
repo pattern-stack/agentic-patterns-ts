@@ -10,7 +10,7 @@
  */
 
 import type { PatternHooks } from "./base.js";
-import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
+import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
 import type { Node, NodeOutcome, NodeResult, NodeRunContext } from "./node.js";
 import { createScratchpad } from "./slot.js";
 
@@ -74,14 +74,17 @@ class SequentialNode<TIn, TCur> implements Node<TIn, TCur> {
     readonly name?: string,
   ) {}
 
-  /** Its nodes in order, each under its name (or `step_<i>`, as `run` names it). */
-  describe(): NodeDescription {
-    return nodeDescription(
+  /**
+   * Its nodes in order, each under its name (or `step_<i>`, as `run` names it);
+   * a repeated key gets `#<position>`.
+   */
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
+    return scope.self(
+      this,
       "sequential",
       this.name ?? "Sequential",
       { continueOnError: this.opts.continueOnError ?? false },
-      this.nodes.map((node, i) => childOf(node.name ?? `step_${i}`, node)),
-      this,
+      scope.children(this.nodes.map((node, i) => ({ key: node.name ?? `step_${i}`, node }))),
     );
   }
 

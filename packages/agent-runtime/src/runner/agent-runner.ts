@@ -258,6 +258,9 @@ export interface AgentRunnerOptions {
  * 4. Repeat until LLM returns final response or maxIterations reached
  */
 export class AgentRunner implements RunnerProtocol {
+  /** Every call assembles `options.messageHistory` into the model's messages. */
+  readonly carriesMessageHistory = true;
+
   // #496: readonly — the bus is resolved per public call (see busFor), never
   // rebound mid-life. `run({eventBus})` used to mutate this field, so with a
   // singleton runner two concurrent calls with different buses interleaved and

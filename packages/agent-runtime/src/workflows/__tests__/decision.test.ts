@@ -28,20 +28,29 @@ interface Call {
   options?: RunOptions;
 }
 
-/** A runner whose runStructured answers `answer`, parsed through the schema it is given. */
-function choosingRunner(answer: unknown, calls: Call[]): RunnerProtocol {
+/**
+ * A runner whose runStructured answers `answer` as it is, WITHOUT validating it
+ * against the schema, so the tests reach Decision's own check. It carries
+ * message history unless told otherwise.
+ */
+function choosingRunner(
+  answer: unknown,
+  calls: Call[],
+  carriesMessageHistory = true,
+): RunnerProtocol {
   return {
+    carriesMessageHistory,
     async run(): Promise<RunResult> {
       throw new Error("Decision must choose through runStructured");
     },
     async runStructured<T>(
       a: AgentLike,
       message: string,
-      schema: ZodType<T>,
+      _schema: ZodType<T>,
       options?: RunOptions,
     ): Promise<StructuredRunResult<T>> {
       calls.push({ agent: a.role.name, message, options });
-      const object = schema.parse(answer);
+      const object = answer as T;
       return {
         response: JSON.stringify(object),
         inputTokens: 10,
@@ -109,7 +118,7 @@ describe("Decision, advisor", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]?.agent).toBe("triager");
     expect(calls[0]?.message).toContain("route: late order");
-    expect(calls[0]?.message).toContain("refund, escalate, answer");
+    expect(calls[0]?.message).toContain('"refund", "escalate", "answer"');
     expect(res.totalInputTokens).toBe(10);
   });
 
@@ -164,10 +173,77 @@ describe("Decision, in-session", () => {
   });
 });
 
+// --- the runner capability, hooks ------------------------------------------
+
+describe("Decision, in-session on a runner that drops message history", () => {
+  it("is refused with a reason; nothing is asked and nothing appended", async () => {
+    const calls: Call[] = [];
+    const appended: CanonicalMessage[][] = [];
+    const triage = new Decision({
+      chooser: { mode: "in-session", session: () => session(transcript, appended) },
+      prompt: () => "what next?",
+      branches: branches([]),
+    });
+    const res = await triage.run(
+      { q: "x" },
+      { runner: choosingRunner({ choice: "answer", reason: "r" }, calls, false) },
+    );
+    expect(res.succeeded).toBe(false);
+    expect(res.error?.message).toMatch(/carriesMessageHistory/);
+    expect(calls).toEqual([]);
+    expect(appended).toEqual([]);
+  });
+
+  it("the advisor mode works on such a runner", async () => {
+    const triage = new Decision({
+      chooser: { mode: "advisor", agent: agent("triager"), session: () => session(transcript, []) },
+      prompt: () => "route",
+      branches: branches([]),
+    });
+    const res = await triage.run(
+      { q: "x" },
+      { runner: choosingRunner({ choice: "answer", reason: "r" }, [], false) },
+    );
+    expect(res.succeeded).toBe(true);
+  });
+});
+
+describe("Decision, pattern hooks", () => {
+  it("fires start, the choose step, the branch step and complete", async () => {
+    const events: string[] = [];
+    const triage = new Decision({
+      name: "triage",
+      chooser: { mode: "advisor", agent: agent("triager") },
+      prompt: () => "route",
+      branches: branches([]),
+    });
+    await triage.run(
+      { q: "x" },
+      {
+        runner: choosingRunner({ choice: "refund", reason: "r" }, []),
+        hooks: {
+          onPatternStart: (e) => void events.push(`start:${e.patternName}`),
+          onStepStart: (e) => void events.push(`step:${e.stepIndex}:${e.stepName}`),
+          onStepComplete: (e) => void events.push(`done:${e.stepIndex}:${e.stepName}`),
+          onPatternComplete: (e) => void events.push(`complete:${e.result.succeeded}`),
+        },
+      },
+    );
+    expect(events).toEqual([
+      "start:triage",
+      "step:0:choose",
+      "done:0:choose",
+      "step:1:refund",
+      "done:1:refund",
+      "complete:true",
+    ]);
+  });
+});
+
 // --- failure and refusal ---------------------------------------------------
 
 describe("Decision, failures", () => {
-  it("an answer outside the declared choices fails the node; no branch runs", async () => {
+  it("an answer outside the choices fails on Decision's own check (the runner did not validate); no branch runs", async () => {
     const ran: string[] = [];
     const triage = new Decision({
       chooser: { mode: "advisor", agent: agent("triager") },
@@ -179,7 +255,34 @@ describe("Decision, failures", () => {
       { runner: choosingRunner({ choice: "teleport", reason: "?" }, []) },
     );
     expect(res.succeeded).toBe(false);
+    expect(res.error?.message).toMatch(/not one of "refund", "escalate", "answer"/);
     expect(ran).toEqual([]);
+  });
+
+  it("in-session, an invalid answer appends nothing to the session", async () => {
+    const appended: CanonicalMessage[][] = [];
+    const triage = new Decision({
+      chooser: { mode: "in-session", session: () => session(transcript, appended) },
+      prompt: () => "route",
+      branches: branches([]),
+    });
+    const res = await triage.run(
+      { q: "x" },
+      { runner: choosingRunner({ choice: "teleport", reason: "?" }, []) },
+    );
+    expect(res.succeeded).toBe(false);
+    expect(appended).toEqual([]);
+  });
+
+  it("refuses in-session without a session source, at construction", () => {
+    expect(
+      () =>
+        new Decision({
+          chooser: { mode: "in-session" } as never,
+          prompt: () => "",
+          branches: { a: new FunctionStep({ fn: () => 1 }), b: new FunctionStep({ fn: () => 2 }) },
+        }),
+    ).toThrow(/in-session needs a session source/);
   });
 
   it("a failing branch fails the node", async () => {

@@ -15,7 +15,7 @@
  */
 
 import type { PatternHooks } from "./base.js";
-import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
+import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { createScratchpad } from "./slot.js";
 
@@ -108,14 +108,10 @@ export class Retry<TIn, TOut> implements Node<TIn, TOut> {
   }
 
   /** One child, `body`: the node it retries, up to `maxAttempts` times. */
-  describe(): NodeDescription {
-    return nodeDescription(
-      "retry",
-      this.name ?? "Retry",
-      { maxAttempts: this.spec.maxAttempts },
-      [childOf("body", this.spec.node)],
-      this,
-    );
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
+    return scope.self(this, "retry", this.name ?? "Retry", { maxAttempts: this.spec.maxAttempts }, [
+      scope.child("body", this.spec.node),
+    ]);
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<RetryResult<TOut>> {

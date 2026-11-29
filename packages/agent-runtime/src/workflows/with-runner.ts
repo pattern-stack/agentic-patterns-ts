@@ -5,6 +5,7 @@
  */
 
 import type { RunnerProtocol } from "../runner/types.js";
+import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 
 /**
@@ -23,9 +24,15 @@ export function withRunner<TIn, TOut>(
   runner: RunnerProtocol,
   opts?: { name?: string },
 ): Node<TIn, TOut> {
-  return {
+  const node: Node<TIn, TOut> = {
     name: opts?.name ?? inner.name,
     run: (input: TIn, ctx: NodeRunContext): Promise<NodeResult<TOut>> =>
       inner.run(input, { ...ctx, runner }),
+    /** One child, `body`: the subtree that runs on `runner` (code, so not recorded). */
+    describe: (scope: DescribeScope = rootScope()): NodeDescription =>
+      scope.self(node, "with-runner", opts?.name ?? inner.name ?? "withRunner", {}, [
+        scope.child("body", inner),
+      ]),
   };
+  return node;
 }
