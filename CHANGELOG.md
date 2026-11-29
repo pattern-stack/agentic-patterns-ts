@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.41.0 (2026-11-29)
+
+Runtime, server and cli move to 0.41.0 in lockstep. Core stays at 0.18.1: nothing in it changed. Everything below is
+additive, with no breaking or behaviour changes.
+
+### Features
+
+- **agent-runtime**: `describe()` on every workflow node (ADR 0012).
+  - `describeTree(root)` returns `{ description, paths, nodeAt(path) }`.
+  - The description is plain JSON: `{ kind, name, path, runsAlone, children, facts }`, frozen. It round-trips
+    through `JSON.stringify` unchanged; output schemas appear as JSON Schema, and no live node, runner or Zod object
+    is in it. Live nodes are reached by path.
+  - `kind` is one of `NODE_KINDS`, with `custom` for a user's own node. `facts` is typed per kind by
+    `NodeFactsByKind`, whose keys are checked equal to the kinds.
+  - Child keys are unique among siblings: a repeat gets `#<position>`, and a `/` is escaped.
+  - Implemented on:
+    - `FunctionStep`, `AgentStep`, `ConfigStep` (`buildWorkflowFromConfig`), `Sequential` (the built node),
+      `Parallel`, `FanOut`, `Loop`, `AccumulatingLoop`, `Retry` and `Accumulate`;
+    - `CoordinatorStep` and `withRunner`;
+    - the nodes `sequentialAgent` and `parallelAgent` return.
+  - Their stages carry stage facts: slot, input, reads, writes, output check, retry, stop and onEmit. A retried
+    stage is a `retry` child around its leaf, and an agent stage is `runsAlone: false`.
+  - An `asAgent` pipeline is described through, as the child `pipeline`.
+  - `describe` is optional on the `Node` interface, so a user's own node keeps compiling. `describeTree` /
+    `describeNode` refuse a node without one, by name and path (`NodeNotDescribableError`).
+  - `NodeToolbox` gains `members`, the node behind each tool.
+- **agent-runtime**: decision models, models that answer typed questions with probabilities instead of text
+  (ADR 0012 §5, `decisions/`).
+  - **The port:**
+    - `DecisionQuestion` (`yes_no`, `choice`, `score`, `box`) and `DecisionAnswer`;
+    - a typed `DecisionInput { text, facts, attachments, context }`;
+    - `DecisionModel.ask({ input, questions })`, which returns `{ answers, model, usage }`, with each answer typed
+      per question key.
+  - **Confidence is ours**, one formula per shape over the raw probabilities (`choiceConfidence`,
+    `yesNoConfidence`, `scoreConfidence`). The provider's own confidence is dropped.
+  - **`DECISION_PROVIDERS`**, over plain `fetch`, `decisionModel({ provider, apiKey, model? })`:
+    - `typesafe` (Jev): structured state; box questions on `jev-1.14`; `contextMode: "long"` raises the 64k / 32k
+      limits to 262k; 429 and 529 are retried, honouring `Retry-After` up to 30 s.
+    - `gemini` (Gemini decision models): labelled text through core's sections; a 262,144-token window and 1–1,000
+      questions; a 400 whose `error.code` is a safety code becomes `DecisionRefusedError`.
+    - Answers come back in the declared order. Every declared option and level needs a probability (never a
+      silent 0), and the probabilities must sum to 1 within 0.02; otherwise the answer is unusable.
+    - Published limits are enforced, and an input over one is refused, never truncated. Only attachment payloads
+      are left out of the estimate.
+    - Attachments and box answers are built to the published shapes but not yet checked against a recorded or live
+      exchange.
+  - **Tests:** a contract suite runs on each provider's recorded fixture. Live tests run only when
+    `TYPESAFE_API_KEY` / `GEMINI_API_KEY` is set.
+- **agent-runtime**: `DecisionAgent` and `DecisionAgentBuilder` (ADR 0012 §6).
+  - It is a sibling of `Agent`, built inline from Persona, Background, Awareness, Judgments and Mission, with no
+    Role and no tools.
+  - It has one verb, `ask`. It answers through a decision model (probabilities), an LLM (structured output, null
+    confidence), or in-session via `DecisionAgent.fromAgent(agent, { session })`, which runs with no tools.
+  - `withFacts(schema)` checks facts before they are sent.
+  - It has the `AgentLike` shape, so `ap` finds it, and a decision-model ask is traced under its name.
+- **agent-runtime**: a `Decision` node routes between declared branches (ADR 0012 §2).
+  - `decider` is a `DecisionAgent` or `{ fn }`. `branches` is `{ key: { describe, node } }`, with `instructions` and
+    optional `facts`, `attachments` and `session` (for an advisor).
+  - `minConfidence` + `below` route an unsure answer; `default` replaces a refusal or an answer outside the
+    branches.
+  - It returns `{ choice, branch, route, confidence, probabilities?, output }`, and exactly one branch runs.
+  - `describe()` records the decider's kind and name, the threshold, `below`, `default` and the facts schema, never
+    the facts' values.
+  - `CoordinatorStep` stays, for open-ended delegation.
+- **agent-runtime**: `RunnerProtocol.carriesMessageHistory`, an optional capability. It is `true` on `AgentRunner`
+  and `false` on `CodingAgentRunner`, which keeps its own session and drops `options.messageHistory`. An in-session
+  `DecisionAgent` requires it and otherwise refuses with a reason, instead of answering without the transcript.
+
 ## 0.40.1 · core 0.18.1 (2026-11-27)
 
 First release published by CI under the `@pattern-stack/agentic-*` names, through npm trusted publishing (OIDC). No code changes from 0.40.0 / core 0.18.0.
