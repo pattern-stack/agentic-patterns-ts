@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.41.0 (2026-11-29)
+
+Runtime, server and cli move to 0.41.0 in lockstep. Core stays at 0.18.1: nothing in it changed. Everything below is
+additive, with no breaking or behaviour changes.
+
+### Features
+
+- **agent-runtime**: `describe()` on every workflow node (ADR 0012) returns the node as plain data: `{ kind, name,
+  node?, children, facts }`, frozen.
+  - `kind` is one of `NODE_KINDS`, and `facts` is typed per kind by `NodeFactsByKind`.
+  - Children are keyed as their parent knows them: node name, branch, choice, team tool name, or `body`.
+  - `node` points back at the described node; code such as prompts and predicates is never copied.
+  - Implemented on `FunctionStep`, `AgentStep`, `Sequential` (the built node), `Parallel`, `FanOut`, `Loop`,
+    `AccumulatingLoop`, `Retry`, `Accumulate`, `CoordinatorStep`, and the nodes `sequentialAgent` and
+    `parallelAgent` return. A stage of those two that seats an agent is described without `node`, because it runs
+    only inside its composite.
+  - `describe` is optional on the `Node` interface, so a user's own node keeps compiling. `describeNode(node)`
+    refuses a node without one, naming it (`NodeNotDescribableError`).
+  - `NodeToolbox` gains `members`, the node behind each tool.
+- **agent-runtime**: a `Decision` node routes between declared branches (ADR 0012).
+  - The branch keys are the choices. The chooser answers one through `runStructured` against a `z.enum` of the keys,
+    so an undeclared answer fails the node. Exactly that branch runs, and the output is `{ choice, reason, output }`.
+  - Who chooses is a `DECISION_MODES` row: `in-session` (the session's agent chooses with the transcript as history,
+    and the turn is appended to the session) or `advisor` (another agent reads the transcript as context, and the
+    session is untouched).
+  - A session is the `DecisionSession` port, `{ agent, history(), append(turn) }`.
+  - `CoordinatorStep` stays, for open-ended delegation. A coordinator that only picks one of N should become a
+    `Decision`.
+
 ## 0.40.1 · core 0.18.1 (2026-11-27)
 
 First release published by CI under the `@pattern-stack/agentic-*` names, through npm trusted publishing (OIDC). No code changes from 0.40.0 / core 0.18.0.
