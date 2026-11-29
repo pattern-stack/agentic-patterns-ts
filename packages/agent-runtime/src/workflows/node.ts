@@ -14,6 +14,7 @@ import type { AgentEventBus } from "../events/agent-event-bus.js";
 import type { RunResult, RunnerProtocol, ToolExecutor } from "../runner/types.js";
 import type { PatternHooks } from "./base.js";
 import type { DepReader } from "./deps.js";
+import type { NodeDescription } from "./describe.js";
 import type { Scratchpad } from "./slot.js";
 
 // ---------------------------------------------------------------------------
@@ -144,4 +145,10 @@ export interface NodeOutcome<TOut> {
 export interface Node<TIn, TOut> {
   readonly name?: string;
   run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<TOut>>;
+  /**
+   * This node as plain data: its kind, name, declared facts and children
+   * (`describe.ts`). Every built-in node implements it; a user's own node may
+   * leave it out, and {@link describeNode} then refuses it by name.
+   */
+  describe?(): NodeDescription;
 }

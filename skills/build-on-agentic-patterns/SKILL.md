@@ -1,6 +1,6 @@
 ---
 name: build-on-agentic-patterns
-description: How to build agents and products on the @agentic-patterns framework — register agents the convention way (`ap` discovers any Agent exported from an `agents/<name>/agent.ts`), treat the framework as a compositional algebra (Capability = Toolbox+Manual+Playbook; Role = Persona+Judgments+Capabilities+Responsibilities), declare per-conversation identity via SessionScope (requireScope/readScope in tools, Awareness.fromScope for prompt identity), and compose multiple steps/agents through the typed Node layer (AgentStep/FunctionStep, the sequentialAgent/parallelAgent stage sugar with typed emit + input:'prior', Sequential/Parallel/FanOut/Loop, Scratchpad, agent-as-tool, CoordinatorStep) — not a prompt-assembly library. Use when scaffolding or extending an agent, toolbox, capability, playbook, manual, or role, when wiring a multi-step workflow or a model-driven coordinator over subagents, when an agent "doesn't show up" in `ap playground`, or when a build "isn't working" (tools no-op, prompt edits do nothing, an agent is one giant mission string).
+description: How to build agents and products on the @agentic-patterns framework — register agents the convention way (`ap` discovers any Agent exported from an `agents/<name>/agent.ts`), treat the framework as a compositional algebra (Capability = Toolbox+Manual+Playbook; Role = Persona+Judgments+Capabilities+Responsibilities), declare per-conversation identity via SessionScope (requireScope/readScope in tools, Awareness.fromScope for prompt identity), and compose multiple steps/agents through the typed Node layer (AgentStep/FunctionStep, the sequentialAgent/parallelAgent stage sugar with typed emit + input:'prior', Sequential/Parallel/FanOut/Loop, Scratchpad, agent-as-tool, CoordinatorStep, the Decision node over declared branches, describe() for walking a tree) — not a prompt-assembly library. Use when scaffolding or extending an agent, toolbox, capability, playbook, manual, or role, when wiring a multi-step workflow or a model-driven coordinator over subagents, when an agent "doesn't show up" in `ap playground`, or when a build "isn't working" (tools no-op, prompt edits do nothing, an agent is one giant mission string).
 when_to_use: "build an agent on agentic-patterns", "register / discover an agent", "my agent doesn't show up in the playground / `ap agents`", "point ap at a folder of agents", "add a toolbox / capability / playbook / manual / role", "scaffold a new agent project", "compose a workflow / pipeline of steps", "make a coordinator that routes to subagents", "agent-as-a-tool", "my tools aren't firing", "the model says the tool errored", "where does this prompt text go", "declare a session scope / per-user config", "requireScope threw ScopeUnavailableError", "instantiateDefaults is deprecated, what replaces it", working in a repo that imports @pattern-stack/agentic-core or @pattern-stack/agentic-runtime.
 # --- SDLC metadata (documentation only; not consumed by the Claude Code runtime) ---
 status: active
@@ -289,12 +289,40 @@ Because it's a `Node`, it composes like any other: a coordinator can be a `Seque
 - `CoordinatorStep` takes a **core `Agent`** (not the minimal `AgentLike`), because the team is wired into its real `Role` so it is both *advertised* to the model and *executable*. The call-site just passes the agent — `withTeamCapability` does the wiring for you.
 - **Reframe for product graphs:** a generator stream is usually a **deterministic workflow** (writer/planner/repair = fixed `AgentStep`s), and only the *top* coordinator does dynamic routing. Don't make everything a coordinator.
 
+### Decision (the model picks one of declared branches)
+
+`Decision` routes between branches declared up front: the branch keys are the choices, the chooser answers one
+(schema-checked, so an undeclared route fails the node), and exactly that branch runs with the decision's input.
+Output: `{ choice, reason, output }`.
+
+```ts
+const triage = new Decision({
+  name: "triage",
+  chooser: { mode: "advisor", agent: triager },          // or { mode: "in-session", session }
+  prompt: (input) => `Where should this go? ${input.text}`,
+  branches: { refund: refundNode, escalate: escalateNode, answer: answerNode },
+});
+```
+
+Who chooses is a `DECISION_MODES` row: `in-session` (the session's own agent chooses with the transcript as history,
+and the choosing turn is appended to the session) or `advisor` (another agent reads the session's transcript as
+context and chooses; the session is untouched). A session is the small `DecisionSession` port, `{ agent, history(),
+append(turn) }`. ADR 0012 has the reasoning.
+
+### `describe()`: walking a tree
+
+Every built-in node has `describe()`: `{ kind, name, node?, children, facts }`, with `kind` from `NODE_KINDS` and
+`facts` typed per kind. Use it to walk a tree from its root (a graph view, a static check, or a host that runs each
+node as its own durable step). `describeNode(node)` refuses a node without one, naming it. Your own `Node` may leave
+`describe()` out, which only stops the tree it sits in from being walked.
+
 ### Choosing the shape
 
 | You have | Use |
 |---|---|
 | Fixed steps, known order | `sequentialAgent` / `parallelAgent` (the stage sugar — typed emit, shared pad, per-stage executors); drop to raw `Sequential`/`FanOut` for hand-wired output→input seams or dynamic-N fan-out |
-| LLM must pick among specialists | `CoordinatorStep` / `delegateTo` — call-and-return routing |
+| LLM must pick ONE of a known set of paths | `Decision`: declared branches, one runs, the others are visible to a host |
+| LLM must delegate open-endedly (call specialists as needed, any order) | `CoordinatorStep` / `delegateTo` — call-and-return routing |
 | Concurrent peers, NO single owner | the async `AgencyRuntime` swarm — choreography, not orchestration; the one mechanism *outside* the Node type, so reach for it last |
 
 ## Deeper references

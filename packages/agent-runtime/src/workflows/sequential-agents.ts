@@ -72,12 +72,13 @@
  */
 
 import { generateId } from "ai";
-import type { ZodType } from "zod";
+import { ZodString, type ZodType } from "zod";
 import type { AgentEvent } from "../events/types.js";
 import { createEvent } from "../events/types.js";
 import type { AgentLike } from "../runner/agent-runner.js";
 import { createToolboxExecutor } from "../runner/toolbox-executor.js";
 import { AgentStep } from "./agent-step.js";
+import { type NodeChild, type NodeDescription, childOf, nodeDescription } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { ObservedScratchpad } from "./observed-scratchpad.js";
 import { retry } from "./retry.js";
@@ -398,6 +399,33 @@ export function assertingNode(
   };
 }
 
+/**
+ * One stage as a described child: a node stage is its node's own description;
+ * an agent stage is an `agent` description without a `node`, since it reads
+ * the pipeline's shared emissions and runs only inside its composite.
+ */
+export function stageChild(
+  key: string,
+  spec: {
+    readonly agent?: unknown;
+    readonly node?: unknown;
+    readonly output?: unknown;
+    readonly maxIterations?: number;
+  },
+): NodeChild {
+  if (spec.node !== undefined) return childOf(key, spec.node as Node<unknown, unknown>);
+  const agent = spec.agent as AgentLike;
+  const output = spec.output as ZodType<unknown> | undefined;
+  return Object.freeze({
+    key,
+    description: nodeDescription("agent", key, {
+      agentName: agent.role.name,
+      ...(output !== undefined && !(output instanceof ZodString) ? { output } : {}),
+      ...(spec.maxIterations !== undefined ? { maxIterations: spec.maxIterations } : {}),
+    }),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // The primitive
 // ---------------------------------------------------------------------------
@@ -554,8 +582,22 @@ export function sequentialAgent(
     for (const w of specs[i]?.writes ?? []) declaredSoFar.add(w.key);
   }
 
+  // The composite's description (describe.ts): one child per stage, in order.
+  // A node stage is its own node's description; an agent stage has no `node`,
+  // because it reads the pipeline's shared emissions and runs only in here.
+  const describeSelf = function (this: Node<unknown, unknown>): NodeDescription {
+    return nodeDescription(
+      "sequential-agents",
+      opts.name ?? "sequential-agents",
+      opts.emit !== undefined ? { emit: opts.emit } : {},
+      specs.map((spec, i) => stageChild(names[i]!, spec)),
+      this,
+    );
+  };
+
   return {
     name: opts.name ?? "sequential-agents",
+    describe: describeSelf,
     async run(input: unknown, ctx: NodeRunContext): Promise<NodeResult<unknown>> {
       const scratchpad = ctx.scratchpad ?? createScratchpad();
       const render = opts.render ?? renderPriorEmission;

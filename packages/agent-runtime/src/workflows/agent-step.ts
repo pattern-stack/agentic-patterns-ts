@@ -17,6 +17,7 @@ import type { AgentLike } from "../runner/agent-runner.js";
 import { deriveToolboxExecutor } from "../runner/toolbox-executor.js";
 import type { RunOptions, RunnerProtocol } from "../runner/types.js";
 import { applyStepModel } from "./base.js";
+import { type NodeDescription, nodeDescription } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { type ScratchpadReader, createScratchpad } from "./slot.js";
 
@@ -106,6 +107,23 @@ export class AgentStep<TIn, TOut = string> implements Node<TIn, TOut> {
 
   constructor(private readonly spec: AgentStepSpec<TIn, TOut>) {
     this.name = spec.name;
+  }
+
+  /** A leaf: its agent's name, and the output schema when the output is structured. */
+  describe(): NodeDescription {
+    const { agent, output, model, maxIterations } = this.spec;
+    return nodeDescription(
+      "agent",
+      this.name ?? agent.role.name,
+      {
+        agentName: agent.role.name,
+        ...(output !== undefined && !isStringSchema(output) ? { output } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(maxIterations !== undefined ? { maxIterations } : {}),
+      },
+      [],
+      this,
+    );
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<TOut>> {

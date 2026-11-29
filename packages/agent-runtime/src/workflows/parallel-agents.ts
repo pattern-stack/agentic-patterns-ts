@@ -55,10 +55,11 @@ import type { ZodType } from "zod";
 import type { AgentLike } from "../runner/agent-runner.js";
 import { createToolboxExecutor } from "../runner/toolbox-executor.js";
 import { AgentStep } from "./agent-step.js";
+import { type NodeDescription, nodeDescription } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { Parallel, type ParallelBranch } from "./parallel.js";
 import { retry } from "./retry.js";
-import { assertingNode } from "./sequential-agents.js";
+import { assertingNode, stageChild } from "./sequential-agents.js";
 import { isAgentLikeShape, isNodeShape } from "./shapes.js";
 import type { ScratchpadAccess, ScratchpadReader, Slot } from "./slot.js";
 import { createScratchpad, slot } from "./slot.js";
@@ -501,8 +502,20 @@ export function parallelAgent<TBranches extends Record<string, unknown> = Record
     },
   });
 
+  // The composite's description (describe.ts): one child per branch, by name.
+  const describeSelf = function (this: Node<unknown, unknown>): NodeDescription {
+    return nodeDescription(
+      "parallel-agents",
+      opts.name ?? "parallel-agents",
+      opts.maxConcurrency != null ? { maxConcurrency: opts.maxConcurrency } : {},
+      specs.map((spec, i) => stageChild(names[i]!, spec)),
+      this,
+    );
+  };
+
   return {
     name: opts.name ?? "parallel-agents",
+    describe: describeSelf,
     async run(
       input: unknown,
       ctx: NodeRunContext,

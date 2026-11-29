@@ -12,6 +12,7 @@
  * ADDITIVE: new file.
  */
 
+import { type NodeDescription, nodeDescription } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { type ScratchpadAccess, createScratchpad } from "./slot.js";
 
@@ -47,6 +48,11 @@ export class FunctionStep<TIn, TOut> implements Node<TIn, TOut> {
 
   constructor(private readonly spec: FunctionStepSpec<TIn, TOut>) {
     this.name = spec.name;
+  }
+
+  /** A leaf: deterministic glue, nothing declared beyond its name. */
+  describe(): NodeDescription {
+    return nodeDescription("function", this.name ?? "FunctionStep", {}, [], this);
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<TOut>> {

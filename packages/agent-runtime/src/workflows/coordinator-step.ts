@@ -23,6 +23,7 @@ import type { ZodType } from "zod";
 import { createToolboxExecutor } from "../runner/toolbox-executor.js";
 import type { RunnerProtocol } from "../runner/types.js";
 import { AgentStep } from "./agent-step.js";
+import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
 import type { NodeToolbox } from "./node-tool.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import type { ScratchpadReader } from "./slot.js";
@@ -113,6 +114,18 @@ export class CoordinatorStep<TIn, TOut> implements Node<TIn, TOut> {
 
   constructor(private readonly spec: CoordinatorStepSpec<TIn, TOut>) {
     this.name = spec.name;
+  }
+
+  /** Its team's members, each under its tool name: the subagents the model may call, in any order. */
+  describe(): NodeDescription {
+    const { agent, team, output } = this.spec;
+    return nodeDescription(
+      "coordinator",
+      this.name ?? agent.role.name,
+      { agentName: agent.role.name, team: team.name, output },
+      Object.entries(team.members).map(([toolName, node]) => childOf(toolName, node)),
+      this,
+    );
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<TOut>> {

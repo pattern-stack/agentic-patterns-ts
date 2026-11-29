@@ -10,6 +10,7 @@
  */
 
 import type { PatternHooks } from "./base.js";
+import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { createScratchpad } from "./slot.js";
 
@@ -45,6 +46,17 @@ export class Loop<TState> implements Node<TState, TState> {
       throw new Error("Loop requires a positive integer `maxIterations`.");
     }
     this.name = spec.name;
+  }
+
+  /** One child, `body`, run until `until` holds or `maxIterations` is reached. */
+  describe(): NodeDescription {
+    return nodeDescription(
+      "loop",
+      this.name ?? "Loop",
+      { maxIterations: this.spec.maxIterations },
+      [childOf("body", this.spec.body)],
+      this,
+    );
   }
 
   async run(input: TState, ctx: NodeRunContext): Promise<LoopResult<TState>> {
@@ -183,6 +195,17 @@ export class AccumulatingLoop<TState, TAcc> implements Node<TState, TAcc> {
       throw new Error("AccumulatingLoop requires a positive integer `maxIterations`.");
     }
     this.name = spec.name;
+  }
+
+  /** One child, `body`, run until `until` holds or `maxIterations` is reached. */
+  describe(): NodeDescription {
+    return nodeDescription(
+      "accumulating-loop",
+      this.name ?? "AccumulatingLoop",
+      { maxIterations: this.spec.maxIterations },
+      [childOf("body", this.spec.body)],
+      this,
+    );
   }
 
   async run(input: TState, ctx: NodeRunContext): Promise<AccumulatingLoopResult<TState, TAcc>> {

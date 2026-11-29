@@ -9,6 +9,7 @@
  */
 
 import type { PatternHooks } from "./base.js";
+import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
 import type { Node, NodeOutcome, NodeResult, NodeRunContext } from "./node.js";
 import { type ScratchpadReader, createScratchpad } from "./slot.js";
 
@@ -39,6 +40,17 @@ export class Accumulate<TIn, TItem, TAcc> implements Node<TIn, TAcc> {
 
   constructor(private readonly spec: AccumulateSpec<TIn, TItem, TAcc>) {
     this.name = spec.name;
+  }
+
+  /** One child, `body`: the step folded over each item of `over(input)`. */
+  describe(): NodeDescription {
+    return nodeDescription(
+      "accumulate",
+      this.name ?? "Accumulate",
+      {},
+      [childOf("body", this.spec.step)],
+      this,
+    );
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<TAcc>> {

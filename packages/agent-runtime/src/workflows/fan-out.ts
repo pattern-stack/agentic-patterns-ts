@@ -12,6 +12,7 @@
 
 import type { PatternHooks } from "./base.js";
 import type { Consolidate } from "./consolidate.js";
+import { type NodeDescription, childOf, nodeDescription } from "./describe.js";
 import type { Node, NodeOutcome, NodeResult, NodeRunContext } from "./node.js";
 import { runWithConcurrency } from "./parallel.js";
 import { type Scratchpad, type ScratchpadReader, createScratchpad } from "./slot.js";
@@ -50,6 +51,21 @@ export class FanOut<TIn, TItem, TOut, TC = TOut[]> implements Node<TIn, TC> {
 
   constructor(private readonly spec: FanOutSpec<TIn, TItem, TOut, TC>) {
     this.name = spec.name;
+  }
+
+  /** One child, `body`: the step run once per item of `over(input)`. */
+  describe(): NodeDescription {
+    const { step, maxConcurrency, consolidate } = this.spec;
+    return nodeDescription(
+      "fan-out",
+      this.name ?? "FanOut",
+      {
+        ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+        consolidates: consolidate !== undefined,
+      },
+      [childOf("body", step)],
+      this,
+    );
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<FanOutResult<TC>> {
