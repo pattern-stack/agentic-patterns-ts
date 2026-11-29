@@ -36,19 +36,23 @@ additive, with no breaking or behaviour changes.
   - **Confidence is ours**, one formula per shape over the raw probabilities (`choiceConfidence`,
     `yesNoConfidence`, `scoreConfidence`). The provider's own confidence is dropped.
   - **`DECISION_PROVIDERS`**, over plain `fetch`, `decisionModel({ provider, apiKey, model? })`:
-    - `typesafe` (Jev): structured state; box questions on `jev-1.14`; `longContext` raises the 64k / 32k limits to
-      262k; 429 and 529 are retried.
+    - `typesafe` (Jev): structured state; box questions on `jev-1.14`; `contextMode: "long"` raises the 64k / 32k
+      limits to 262k; 429 and 529 are retried, honouring `Retry-After` up to 30 s.
     - `gemini` (Gemini decision models): labelled text through core's sections; a 262,144-token window and 1–1,000
-      questions; a safety 400 becomes `DecisionRefusedError`.
-    - Answers come back in the declared order. Published limits are enforced, and an input over one is refused,
-      never truncated.
+      questions; a 400 whose `error.code` is a safety code becomes `DecisionRefusedError`.
+    - Answers come back in the declared order. Every declared option and level needs a probability (never a
+      silent 0), and the probabilities must sum to 1 within 0.02; otherwise the answer is unusable.
+    - Published limits are enforced, and an input over one is refused, never truncated. Only attachment payloads
+      are left out of the estimate.
+    - Attachments and box answers are built to the published shapes but not yet checked against a recorded or live
+      exchange.
   - **Tests:** a contract suite runs on each provider's recorded fixture. Live tests run only when
     `TYPESAFE_API_KEY` / `GEMINI_API_KEY` is set.
 - **agent-runtime**: `DecisionAgent` and `DecisionAgentBuilder` (ADR 0012 §6).
   - It is a sibling of `Agent`, built inline from Persona, Background, Awareness, Judgments and Mission, with no
     Role and no tools.
   - It has one verb, `ask`. It answers through a decision model (probabilities), an LLM (structured output, null
-    confidence), or in-session via `DecisionAgent.fromAgent(agent, { session })`.
+    confidence), or in-session via `DecisionAgent.fromAgent(agent, { session })`, which runs with no tools.
   - `withFacts(schema)` checks facts before they are sent.
   - It has the `AgentLike` shape, so `ap` finds it, and a decision-model ask is traced under its name.
 - **agent-runtime**: a `Decision` node routes between declared branches (ADR 0012 §2).
