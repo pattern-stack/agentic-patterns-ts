@@ -1,0 +1,26 @@
+{
+  "model": "jev-latest",
+  "state": "It is 22:40 on a Sunday. Living room: TV on, 2 people present, lights at 100%. Bedroom: lights off, motion 25 minutes ago. Hallway: light on. Sam said: 'getting ready to watch a movie'.",
+  "questions": {
+    "action": {
+      "type": "choice",
+      "instructions": "What should the lights do now?",
+      "criteria": {
+        "dim_living": "Dim the living room for viewing",
+        "movie_scene": "Run the movie scene (living dim, hallway off)",
+        "all_off": "Turn every light off",
+        "ask_human": "Unclear; ask Sam first"
+      }
+    },
+    "someone_asleep": {
+      "type": "noul",
+      "instructions": "Is someone likely asleep in the bedroom?",
+      "criteria": { "true": "Someone is likely asleep", "false": "Nobody is likely asleep" }
+    },
+    "urgency": {
+      "type": "score",
+      "instructions": "How urgent is acting on the lights?",
+      "criteria": ["Not urgent", "Somewhat urgent", "Urgent", "Very urgent"]
+    }
+  }
+}

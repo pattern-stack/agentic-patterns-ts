@@ -40,12 +40,14 @@ export {
 } from "./describe.js";
 
 export {
-  DECISION_MODES,
-  type DecisionMode,
-  type DecisionSession,
-  type DecisionSessionSource,
-  type DecisionChooser,
-  type ChooserOf,
+  DECIDER_KINDS,
+  DECISION_ROUTES,
+  type DeciderKind,
+  type DecisionRoute,
+  type Decider,
+  type FnDecider,
+  type FnDecision,
+  type DecisionBranch,
   type DecisionSpec,
   type DecisionOutput,
   Decision,

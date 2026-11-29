@@ -95,11 +95,27 @@ export interface NodeFactsByKind {
   retry: { readonly maxAttempts: number };
   accumulate: Record<string, never>;
   decision: {
-    /** The keys the chooser may answer, in declaration order: one per branch. */
+    /** The branch keys, in declaration order. */
     readonly choices: readonly string[];
-    readonly mode: "in-session" | "advisor";
-    /** The choosing agent's role name; null in-session, where the session's agent chooses. */
-    readonly agentName: string | null;
+    /** What each branch means: the option descriptions the decider reads. */
+    readonly descriptions: { readonly [choice: string]: string };
+    /** What decides: a decision agent, or code. */
+    readonly decider: "agent" | "fn";
+    /** The decision agent's name; null for code. */
+    readonly deciderName: string | null;
+    /** How the agent answers (`decision-model`, `llm`, `in-session`); null for code. */
+    readonly answers: string | null;
+    /** The model it answers with; null for code. */
+    readonly model: string | null;
+    /** The facts' schema the agent checks before sending, as JSON Schema; null without one. */
+    readonly factsSchema: JsonSchema | null;
+    /** The instructions, when they are a fixed string; null when built from the input. */
+    readonly instructions: string | null;
+    /** The confidence under which `below` runs; null without a threshold. */
+    readonly minConfidence: number | null;
+    readonly below: string | null;
+    /** The branch run when there is no usable answer; null without one. */
+    readonly default: string | null;
   };
   coordinator: {
     readonly agentName: string;

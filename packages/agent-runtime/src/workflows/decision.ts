@@ -1,210 +1,242 @@
 /**
- * `Decision` — an agent picks one of a declared set of branches, then that
- * branch runs (ADR-0012).
+ * `Decision` — a decider picks one of a declared set of branches, then exactly
+ * that branch runs (ADR-0012).
  *
- * The routes are data: every branch is declared up front, keyed by the choices
- * the agent may answer (a Zod enum built from the keys). So a host can see every
- * route before the run (`describe()` lists them all), a durable engine can
- * record which one ran and show the rest as not taken, and the model can never
- * route somewhere undeclared: its answer is checked against the choices.
+ * The routes are data: every branch is declared up front with what it means
+ * (`{ describe, node }`). A host sees every route before the run (`describe()`
+ * lists them all), a durable engine records which one ran and shows the rest
+ * as not taken, and nothing routes somewhere undeclared: every answer is
+ * checked against the branch keys.
  *
- * Who chooses is the {@link DECISION_MODES} row:
- *  - `in-session` — the session's own agent chooses, with the session's
- *    transcript as its message history, and the choosing turn joins the
- *    session. It needs a runner that carries message history
- *    (`RunnerProtocol.carriesMessageHistory`); on one that doesn't, the choice
- *    would be made blind, so the node refuses it.
- *  - `advisor` — another agent chooses. It reads the session's transcript (when
- *    given) as context in its prompt, and the session is left as it was.
+ * What decides is a row of {@link DECIDERS}:
+ *  - `agent` — a {@link DecisionAgent}, asked one choice question built from
+ *    the branch keys and their descriptions. With a decision model it answers
+ *    with probabilities (a real confidence); with an LLM, it has none. In-session
+ *    is `DecisionAgent.fromAgent(sessionAgent, { session })`; an advisor is a
+ *    decision agent handed the session to read (`session`).
+ *  - `fn` — code: `{ fn: (input, facts) => key | { choice, confidence?, probabilities? } }`.
+ *
+ * Around the answer: `minConfidence` with `below` sends an unsure answer to a
+ * declared branch, and `default` takes the place of a missing answer (a
+ * refusal, or one outside the branches).
  *
  * For open-ended delegation, where the model calls subagents as tools as often
  * as it needs, use {@link CoordinatorStep}; a coordinator that only ever picks
  * one of N subagents is a `Decision`.
  */
 
-import { z } from "zod";
-import type { AgentLike, CanonicalMessage, RunOptions, RunnerProtocol } from "../runner/types.js";
+import { type DecisionSession, isDecisionAgent } from "../decisions/agent.js";
+import type { DecisionAgent } from "../decisions/agent.js";
+import {
+  type DecisionAttachment,
+  DecisionRefusedError,
+  DecisionResponseError,
+} from "../decisions/types.js";
 import type { PatternHooks } from "./base.js";
-import { applyStepModel } from "./base.js";
-import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
+import { type DescribeScope, type NodeDescription, jsonSchemaOf, rootScope } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { type ScratchpadReader, createScratchpad } from "./slot.js";
-
-// ---------------------------------------------------------------------------
-// Modes and sessions
-// ---------------------------------------------------------------------------
-
-/** Who chooses: the session's own agent (`in-session`) or another agent (`advisor`). */
-export const DECISION_MODES = ["in-session", "advisor"] as const;
-export type DecisionMode = (typeof DECISION_MODES)[number];
-
-/** A running agent session a decision reads (and, in-session, writes its turn to). */
-export interface DecisionSession {
-  /** The agent this session talks to. In-session, it is the one that chooses. */
-  readonly agent: AgentLike;
-  /** The transcript so far, oldest first. */
-  history(): readonly CanonicalMessage[] | Promise<readonly CanonicalMessage[]>;
-  /** Appends the choosing turn (the question, then the choice). Called in-session only, after a valid choice. */
-  append(turn: readonly CanonicalMessage[]): void | Promise<void>;
-}
-
-/** Where the session comes from: built from the decision's input and the run's context. */
-export type DecisionSessionSource<TIn> = (
-  input: TIn,
-  ctx: NodeRunContext,
-) => DecisionSession | Promise<DecisionSession>;
-
-/** Each mode's chooser fields. */
-interface ChooserFieldsByMode<TIn> {
-  "in-session": {
-    /** The session whose agent chooses. Required: in-session means inside one. */
-    readonly session: DecisionSessionSource<TIn>;
-  };
-  advisor: {
-    /** The agent that chooses. */
-    readonly agent: AgentLike;
-    /** A session to read as context, left untouched. Absent: it chooses from the prompt alone. */
-    readonly session?: DecisionSessionSource<TIn>;
-  };
-}
-
-/** The chooser of one mode. */
-export type ChooserOf<TIn, M extends DecisionMode> = {
-  readonly mode: M;
-} & ChooserFieldsByMode<TIn>[M];
-
-/** Who chooses, and from which session. */
-export type DecisionChooser<TIn> = { [M in DecisionMode]: ChooserOf<TIn, M> }[DecisionMode];
 
 // ---------------------------------------------------------------------------
 // Spec + result
 // ---------------------------------------------------------------------------
 
-export interface DecisionSpec<TIn, K extends string, TOut> {
-  readonly name?: string;
-  /** Who chooses: {@link DecisionChooser}. */
-  readonly chooser: DecisionChooser<TIn>;
-  /** The question put to the chooser. The choices are added by the node, each quoted. */
-  readonly prompt: (input: TIn, scratchpad: ScratchpadReader) => string;
-  /** One node per choice, keyed by the choice. At least two. Each runs with the decision's input. */
-  readonly branches: { readonly [P in K]: Node<TIn, TOut> };
-  /** A per-decision model override for the chooser. */
-  readonly model?: string;
-  /** A per-decision runner, else the context's. Its `runStructured` is required. */
-  readonly runner?: RunnerProtocol;
+/** What a code decider returns: a branch key, or one with its confidence and probabilities. */
+export type FnDecision<K extends string> =
+  | K
+  | {
+      readonly choice: K;
+      /** 0..1, when the code knows one. */
+      readonly confidence?: number;
+      readonly probabilities?: Readonly<Record<K, number>>;
+    };
+
+/** A code decider. */
+export interface FnDecider<TIn, K extends string> {
+  /** Decides from the input and the facts (undefined without `facts`). */
+  readonly fn: (input: TIn, facts: unknown) => FnDecision<K> | Promise<FnDecision<K>>;
 }
 
-/** What a decision returns: the chosen key, the chooser's reason, and the branch's output. */
+/** What decides: a decision agent, or code. */
+export type Decider<TIn, K extends string> = DecisionAgent | FnDecider<TIn, K>;
+
+/** One branch: what it means (the option a decider reads) and the node that runs. */
+export interface DecisionBranch<TIn, TOut> {
+  /** What choosing this branch means, in words: the choice question's option description. */
+  readonly describe: string;
+  readonly node: Node<TIn, TOut>;
+}
+
+export interface DecisionSpec<TIn, K extends string, TOut> {
+  readonly name?: string;
+  /** What decides: {@link Decider}. */
+  readonly decider: Decider<TIn, K>;
+  /** What is being decided, in words: the request a decision agent reads (a string, or built from the input). */
+  readonly instructions: string | ((input: TIn, scratchpad: ScratchpadReader) => string);
+  /** One branch per choice, keyed by the choice. At least two. Each runs with the decision's input. */
+  readonly branches: { readonly [P in K]: DecisionBranch<TIn, TOut> };
+  /** What is true right now, from the input: checked against the decision agent's facts schema before it is sent. */
+  readonly facts?: (input: TIn, ctx: NodeRunContext) => unknown | Promise<unknown>;
+  /** Images the decision is about, from the input (a decision model that takes them). */
+  readonly attachments?: (input: TIn, ctx: NodeRunContext) => readonly DecisionAttachment[];
+  /** A session for an advisor to read; left untouched. (In-session agents bring their own.) */
+  readonly session?: (
+    input: TIn,
+    ctx: NodeRunContext,
+  ) => DecisionSession | Promise<DecisionSession>;
+  /**
+   * Below this confidence (0..1), the `below` branch runs instead of the choice.
+   * A decider with no confidence (an LLM; code that gives none) counts as below
+   * whenever this is set.
+   */
+  readonly minConfidence?: number;
+  /** The branch run when the confidence is under `minConfidence`. Required with it. */
+  readonly below?: K;
+  /** The branch run when there is no usable answer (a refusal, or one outside the branches). Absent: the node fails. */
+  readonly default?: K;
+}
+
+/** Why the branch that ran was chosen. */
+export const DECISION_ROUTES = ["chosen", "below", "default"] as const;
+export type DecisionRoute = (typeof DECISION_ROUTES)[number];
+
+/** What a decision returns. */
 export interface DecisionOutput<K extends string, TOut> {
-  readonly choice: K;
-  readonly reason: string;
+  /** The decider's answer; null when there was no usable one (the `default` branch ran). */
+  readonly choice: K | null;
+  /** The branch that ran. */
+  readonly branch: K;
+  /** Why it ran: the choice, its confidence was below `minConfidence`, or the `default`. */
+  readonly route: DecisionRoute;
+  /** 0..1 from a decision model (or code that gives one); null from an LLM. */
+  readonly confidence: number | null;
+  /** Each branch's probability, when the decider gives them (a decision model). */
+  readonly probabilities?: Readonly<Record<K, number>>;
+  /** The branch's output. */
   readonly output: TOut;
 }
 
 // ---------------------------------------------------------------------------
-// The mode table
+// The decider table
 // ---------------------------------------------------------------------------
 
-interface Choosing {
-  readonly agent: AgentLike;
-  /** Passed as the run's message history (the chooser's own conversation). */
-  readonly messageHistory?: CanonicalMessage[];
-  /** The message sent: the question, with the transcript as context for an advisor. */
-  readonly message: string;
-  /** After a valid choice: in-session, the turn joins the session. */
-  readonly record: (choice: { choice: string; reason: string }) => Promise<void>;
+/** What decides, once. */
+export const DECIDER_KINDS = ["agent", "fn"] as const;
+export type DeciderKind = (typeof DECIDER_KINDS)[number];
+
+/** The answer is unusable (a refusal, or one outside the branches): the `default` branch's case. */
+class NoUsableAnswerError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NoUsableAnswerError";
+  }
 }
 
-interface ModeRow<M extends DecisionMode> {
-  /** The choosing agent's role name for `describe()`: null when it is the session's, known only at run time. */
-  readonly agentName: (chooser: ChooserOf<unknown, M>) => string | null;
-  /** Checks the chooser at construction (a JS caller, or an `as` cast, can skip what the type requires). */
-  readonly checkChooser: (chooser: ChooserOf<unknown, M>, label: string) => void;
-  /** Checks the runner can serve this mode; throws a reason when it can't. */
-  readonly checkRunner: (runner: RunnerProtocol) => void;
-  readonly choosing: (
-    chooser: ChooserOf<unknown, M>,
-    session: DecisionSession | null,
-    question: string,
-  ) => Promise<Choosing>;
+interface Decided {
+  readonly choice: string;
+  readonly confidence: number | null;
+  readonly probabilities?: Readonly<Record<string, number>>;
+  readonly inputTokens: number;
 }
 
-const MODES: { readonly [M in DecisionMode]: ModeRow<M> } = {
-  "in-session": {
-    agentName: () => null,
-    checkChooser: (chooser, label) => {
-      if (typeof (chooser as { session?: unknown }).session !== "function") {
-        throw new Error(`${label}: in-session needs a session source`);
-      }
-    },
-    checkRunner: (runner) => {
-      if (runner.carriesMessageHistory !== true) {
-        throw new Error(
-          "Decision: in-session needs a runner that carries message history (carriesMessageHistory: true) — this runner would choose without the session's transcript. Use AgentRunner, or the advisor mode.",
+interface Asking {
+  readonly input: unknown;
+  readonly ctx: NodeRunContext;
+  readonly instructions: string;
+  readonly descriptions: Readonly<Record<string, string>>;
+  readonly facts: unknown;
+  readonly attachments: readonly DecisionAttachment[];
+  readonly session?: DecisionSession;
+  readonly label: string;
+}
+
+/** The neutral wording of the one choice question a decision agent is asked. */
+const CHOOSE = "Which option fits?";
+
+const DECIDERS: {
+  readonly [D in DeciderKind]: {
+    /** What `describe()` records about it. */
+    readonly facts: (decider: never) => {
+      readonly deciderName: string | null;
+      readonly answers: string | null;
+      readonly model: string | null;
+      readonly factsSchema: ReturnType<typeof jsonSchemaOf> | null;
+    };
+    readonly decide: (decider: never, asking: Asking) => Promise<Decided>;
+  };
+} = {
+  agent: {
+    facts: (agent: DecisionAgent) => ({
+      deciderName: agent.role.name,
+      answers: agent.source,
+      model: agent.getModel() ?? null,
+      factsSchema: agent.factsSchema !== undefined ? jsonSchemaOf(agent.factsSchema) : null,
+    }),
+    decide: async (agent: DecisionAgent, asking: Asking) => {
+      const { ctx } = asking;
+      let result: Awaited<ReturnType<DecisionAgent["ask"]>>;
+      try {
+        result = await agent.ask(
+          {
+            input: {
+              text: asking.instructions,
+              ...(asking.facts !== undefined ? { facts: asking.facts } : {}),
+              ...(asking.attachments.length > 0 ? { attachments: asking.attachments } : {}),
+            },
+            questions: {
+              decision: { kind: "choice", instructions: CHOOSE, options: asking.descriptions },
+            },
+            ...(asking.session !== undefined ? { session: asking.session } : {}),
+          },
+          {
+            runner: ctx.runner,
+            ...(ctx.eventBus !== undefined ? { eventBus: ctx.eventBus } : {}),
+            ...(ctx.scope !== undefined ? { scope: ctx.scope } : {}),
+            ...(ctx.traceId !== undefined ? { traceId: ctx.traceId } : {}),
+            ...(ctx.runId !== undefined ? { runId: ctx.runId } : {}),
+            ...(ctx.parentSpanId !== undefined ? { parentSpanId: ctx.parentSpanId } : {}),
+          },
         );
+      } catch (error) {
+        if (error instanceof DecisionRefusedError || error instanceof DecisionResponseError) {
+          throw new NoUsableAnswerError(error.message);
+        }
+        throw error;
       }
-    },
-    choosing: async (_chooser, session, question) => {
-      // The chooser's type requires a session, and the constructor checks it; this guards a session source that returns nothing.
-      if (session === null) throw new Error("Decision: in-session needs a session");
+      const answer = result.answers.decision;
+      if (answer?.kind !== "choice") {
+        throw new NoUsableAnswerError(`${asking.label}: the decision agent gave no choice`);
+      }
       return {
-        agent: session.agent,
-        messageHistory: [...(await session.history())],
-        message: question,
-        record: async (choice) => {
-          await session.append([
-            { kind: "request", parts: [{ type: "text", content: question }] },
-            { kind: "response", parts: [{ type: "text", content: JSON.stringify(choice) }] },
-          ]);
-        },
+        choice: answer.choice,
+        confidence: answer.confidence,
+        ...(answer.probabilities !== undefined ? { probabilities: answer.probabilities } : {}),
+        inputTokens: result.usage.inputTokens,
       };
     },
   },
-  advisor: {
-    agentName: (chooser) => chooser.agent.role.name,
-    checkChooser: (chooser, label) => {
-      if (typeof (chooser as { agent?: { role?: unknown } }).agent?.role !== "object") {
-        throw new Error(`${label}: advisor needs an agent`);
-      }
-    },
-    checkRunner: () => {},
-    choosing: async (chooser, session, question) => {
-      const transcript = session === null ? null : renderTranscript(await session.history());
+  fn: {
+    facts: () => ({ deciderName: null, answers: null, model: null, factsSchema: null }),
+    decide: async (decider: FnDecider<unknown, string>, asking: Asking) => {
+      const out = await decider.fn(asking.input, asking.facts);
+      const shaped = typeof out === "string" ? { choice: out } : out;
       return {
-        agent: chooser.agent,
-        message:
-          transcript === null
-            ? question
-            : `The conversation so far:\n\n${transcript}\n\n---\n\n${question}`,
-        record: async () => {},
+        choice: shaped.choice,
+        confidence: shaped.confidence ?? null,
+        ...(shaped.probabilities !== undefined ? { probabilities: shaped.probabilities } : {}),
+        inputTokens: 0,
       };
     },
   },
 };
 
-/** The chooser's row, typed to its mode (the correlated index keeps chooser and row in step). */
-function rowOf<M extends DecisionMode>(chooser: ChooserOf<unknown, M>): ModeRow<M> {
-  const row = (MODES as Partial<Record<string, ModeRow<M>>>)[chooser.mode];
-  if (row === undefined) {
-    throw new Error(
-      `Decision: unknown mode '${String(chooser.mode)}' — the modes are ${DECISION_MODES.map((m) => `'${m}'`).join(", ")}`,
-    );
-  }
-  return row;
-}
-
-/** A transcript as plain text for an advisor's prompt: one line per message's text. */
-function renderTranscript(history: readonly CanonicalMessage[]): string {
-  return history
-    .map((m) => {
-      const who = m.kind === "request" ? "User" : "Assistant";
-      const text = m.parts
-        .map((p) => p.content)
-        .filter((c): c is string => typeof c === "string" && c.length > 0)
-        .join("\n");
-      return `${who}: ${text}`;
-    })
-    .join("\n\n");
+/** The decider's kind: a decision agent by its shape, else code. Refuses anything else, naming the kinds. */
+function deciderKindOf(decider: unknown, label: string): DeciderKind {
+  if (isDecisionAgent(decider)) return "agent";
+  if (typeof (decider as { fn?: unknown } | null)?.fn === "function") return "fn";
+  throw new Error(
+    `${label}: a decider is a DecisionAgent or { fn } — the kinds are ${DECIDER_KINDS.join(", ")}`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -215,50 +247,79 @@ export class Decision<TIn, K extends string, TOut> implements Node<TIn, Decision
   readonly name?: string;
   /** The declared choices, in declaration order. */
   readonly choices: readonly K[];
-  private readonly schema: z.ZodType<{ choice: K; reason: string }>;
+  private readonly label: string;
+  private readonly kind: DeciderKind;
 
   constructor(private readonly spec: DecisionSpec<TIn, K, TOut>) {
-    const label = `Decision${spec.name !== undefined ? ` '${spec.name}'` : ""}`;
+    this.label = `Decision${spec.name !== undefined ? ` '${spec.name}'` : ""}`;
     const keys = Object.keys(spec.branches) as K[];
     if (keys.length < 2) {
-      throw new Error(`${label}: needs at least two branches, got ${keys.length}`);
+      throw new Error(`${this.label}: needs at least two branches, got ${keys.length}`);
     }
-    const chooser = spec.chooser as ChooserOf<unknown, DecisionMode>;
-    rowOf(chooser).checkChooser(chooser, label);
+    this.kind = deciderKindOf(spec.decider, this.label);
+    if (spec.minConfidence !== undefined) {
+      if (!(spec.minConfidence >= 0 && spec.minConfidence <= 1)) {
+        throw new Error(
+          `${this.label}: minConfidence must be between 0 and 1, got ${spec.minConfidence}`,
+        );
+      }
+      if (spec.below === undefined)
+        throw new Error(`${this.label}: minConfidence needs a below branch`);
+    } else if (spec.below !== undefined) {
+      throw new Error(`${this.label}: below needs a minConfidence`);
+    }
+    for (const [option, key] of [
+      ["below", spec.below],
+      ["default", spec.default],
+    ] as const) {
+      if (key !== undefined && !keys.includes(key)) {
+        throw new Error(
+          `${this.label}: ${option} '${key}' is not a branch — the branches are ${keys.join(", ")}`,
+        );
+      }
+    }
     this.name = spec.name;
     this.choices = Object.freeze(keys);
-    this.schema = z.object({
-      choice: z.enum(keys as [K, ...K[]]),
-      reason: z.string(),
-    }) as unknown as z.ZodType<{ choice: K; reason: string }>;
   }
 
-  /** Every branch, under its choice: the routes not taken are part of the description. */
+  /** Each branch's description, by key. */
+  private descriptions(): Record<K, string> {
+    return Object.fromEntries(
+      this.choices.map((k) => [k, this.spec.branches[k].describe]),
+    ) as Record<K, string>;
+  }
+
+  /**
+   * Every branch under its choice (the routes not taken are part of it), the
+   * decider's kind and name, its threshold, `below` and `default`, the branch
+   * descriptions and the facts' schema. Never the facts' values: those are the
+   * run's, recorded where the run is.
+   */
   describe(scope: DescribeScope = rootScope()): NodeDescription {
-    const chooser = this.spec.chooser as ChooserOf<unknown, DecisionMode>;
     return scope.self(
       this,
       "decision",
       this.name ?? "Decision",
       {
         choices: [...this.choices],
-        mode: chooser.mode,
-        agentName: rowOf(chooser).agentName(chooser),
+        descriptions: this.descriptions(),
+        decider: this.kind,
+        ...DECIDERS[this.kind].facts(this.spec.decider as never),
+        instructions: typeof this.spec.instructions === "string" ? this.spec.instructions : null,
+        minConfidence: this.spec.minConfidence ?? null,
+        below: this.spec.below ?? null,
+        default: this.spec.default ?? null,
       },
-      scope.children(this.choices.map((k) => ({ key: k, node: this.spec.branches[k] }))),
+      scope.children(this.choices.map((k) => ({ key: k, node: this.spec.branches[k].node }))),
     );
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<DecisionOutput<K, TOut>>> {
     const hooks: PatternHooks | undefined = ctx.hooks;
     const patternName = this.name ?? "Decision";
-    const runner = this.spec.runner ?? ctx.runner;
     let inputTokens = 0;
     let outputTokens = 0;
-
-    const finish = async (
-      result: NodeResult<DecisionOutput<K, TOut>>,
-    ): Promise<NodeResult<DecisionOutput<K, TOut>>> => {
+    const finish = async (result: NodeResult<DecisionOutput<K, TOut>>) => {
       await hooks?.onPatternComplete?.({
         type: "pattern.complete",
         patternName,
@@ -287,67 +348,69 @@ export class Decision<TIn, K extends string, TOut> implements Node<TIn, Decision
 
     await hooks?.onPatternStart?.({ type: "pattern.start", patternName, timestamp: new Date() });
 
-    // Step 0: choose.
+    // Step 0: decide.
     await hooks?.onStepStart?.({
       type: "pattern.step.start",
-      stepName: "choose",
+      stepName: "decide",
       stepIndex: 0,
       timestamp: new Date(),
     });
-    let picked: { choice: K; reason: string };
+    let route: DecisionRoute;
+    let branch: K;
+    let decided: Decided | null = null;
     try {
-      const chooser = this.spec.chooser as ChooserOf<unknown, DecisionMode>;
-      const row = rowOf(chooser);
-      if (!runner.runStructured) {
-        throw new Error(`${patternName}: the runner has no runStructured, which choosing needs`);
-      }
-      row.checkRunner(runner);
-      const source = this.spec.chooser.session;
-      const session = source ? await source(input, ctx) : null;
-      const quoted = this.choices.map((c) => JSON.stringify(c)).join(", ");
-      const question = `${this.spec.prompt(input, (ctx.scratchpad ?? createScratchpad()).reader())}\n\nAnswer with exactly one choice from: ${quoted}, and a one-line reason.`;
-      const choosing = await row.choosing(chooser, session, question);
-      const opts: RunOptions = {
-        ...(choosing.messageHistory !== undefined
-          ? { messageHistory: choosing.messageHistory }
+      const instructions =
+        typeof this.spec.instructions === "string"
+          ? this.spec.instructions
+          : this.spec.instructions(input, (ctx.scratchpad ?? createScratchpad()).reader());
+      const asking: Asking = {
+        input,
+        ctx,
+        instructions,
+        descriptions: this.descriptions(),
+        facts: this.spec.facts !== undefined ? await this.spec.facts(input, ctx) : undefined,
+        attachments: this.spec.attachments?.(input, ctx) ?? [],
+        ...(this.spec.session !== undefined
+          ? { session: await this.spec.session(input, ctx) }
           : {}),
-        traceId: ctx.traceId,
-        parentSpanId: ctx.parentSpanId,
-        eventBus: ctx.eventBus,
-        host: {
-          scratchpad: ctx.scratchpad,
-          deps: ctx.deps,
-          eventBus: ctx.eventBus,
-          scope: ctx.scope,
-        },
+        label: this.label,
       };
-      const r = await runner.runStructured(
-        applyStepModel(choosing.agent, this.spec.model),
-        choosing.message,
-        this.schema,
-        opts,
-      );
-      inputTokens += r.inputTokens;
-      outputTokens += r.outputTokens;
-      // The runner's own validation is not trusted: an answer outside the choices fails here, before anything is recorded.
-      const checked = this.schema.safeParse(r.object);
-      if (!checked.success) {
-        throw new Error(
-          `${patternName}: the chooser answered ${JSON.stringify(r.object)}, which is not one of ${quoted}`,
-        );
+      try {
+        decided = await DECIDERS[this.kind].decide(this.spec.decider as never, asking);
+        inputTokens += decided.inputTokens;
+        // Never trust the decider's own checks: an answer outside the branches has no branch.
+        if (!(this.choices as readonly string[]).includes(decided.choice)) {
+          throw new NoUsableAnswerError(
+            `${this.label}: the decider answered ${JSON.stringify(decided.choice)}, which is not one of ${this.choices.map((c) => JSON.stringify(c)).join(", ")}`,
+          );
+        }
+        const unsure =
+          this.spec.minConfidence !== undefined &&
+          (decided.confidence === null || decided.confidence < this.spec.minConfidence);
+        route = unsure ? "below" : "chosen";
+        branch = unsure ? (this.spec.below as K) : (decided.choice as K);
+      } catch (error) {
+        if (!(error instanceof NoUsableAnswerError) || this.spec.default === undefined) throw error;
+        decided = null;
+        route = "default";
+        branch = this.spec.default;
       }
-      picked = checked.data;
-      await choosing.record(picked);
     } catch (error) {
-      return failed("choose", 0, error);
+      return failed("decide", 0, error);
     }
     await hooks?.onStepComplete?.({
       type: "pattern.step.complete",
-      stepName: "choose",
+      stepName: "decide",
       stepIndex: 0,
       result: {
-        nodeName: "choose",
-        output: picked,
+        nodeName: "decide",
+        output: {
+          choice: decided?.choice ?? null,
+          branch,
+          route,
+          confidence: decided?.confidence ?? null,
+          ...(decided?.probabilities !== undefined ? { probabilities: decided.probabilities } : {}),
+        },
         succeeded: true,
         inputTokens,
         outputTokens,
@@ -355,25 +418,24 @@ export class Decision<TIn, K extends string, TOut> implements Node<TIn, Decision
       timestamp: new Date(),
     });
 
-    // Step 1: the chosen branch.
+    // Step 1: exactly one branch.
     await hooks?.onStepStart?.({
       type: "pattern.step.start",
-      stepName: picked.choice,
+      stepName: branch,
       stepIndex: 1,
       timestamp: new Date(),
     });
-    const res = await this.spec.branches[picked.choice].run(input, ctx);
+    const res = await this.spec.branches[branch].node.run(input, ctx);
     inputTokens += res.totalInputTokens;
     outputTokens += res.totalOutputTokens;
-    if (!res.succeeded) {
-      return failed(picked.choice, 1, res.error ?? new Error(`branch '${picked.choice}' failed`));
-    }
+    if (!res.succeeded)
+      return failed(branch, 1, res.error ?? new Error(`branch '${branch}' failed`));
     await hooks?.onStepComplete?.({
       type: "pattern.step.complete",
-      stepName: picked.choice,
+      stepName: branch,
       stepIndex: 1,
       result: {
-        nodeName: picked.choice,
+        nodeName: branch,
         output: res.output,
         succeeded: true,
         inputTokens: res.totalInputTokens,
@@ -382,7 +444,16 @@ export class Decision<TIn, K extends string, TOut> implements Node<TIn, Decision
       timestamp: new Date(),
     });
     return finish({
-      output: Object.freeze({ choice: picked.choice, reason: picked.reason, output: res.output }),
+      output: Object.freeze({
+        choice: (decided?.choice ?? null) as K | null,
+        branch,
+        route,
+        confidence: decided?.confidence ?? null,
+        ...(decided?.probabilities !== undefined
+          ? { probabilities: decided.probabilities as Readonly<Record<K, number>> }
+          : {}),
+        output: res.output,
+      }),
       succeeded: true,
       totalInputTokens: inputTokens,
       totalOutputTokens: outputTokens,

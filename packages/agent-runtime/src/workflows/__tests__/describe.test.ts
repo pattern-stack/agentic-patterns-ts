@@ -1,6 +1,7 @@
 import { Agent, Mission, Persona, RoleBuilder } from "@pattern-stack/agentic-core";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { DecisionAgentBuilder } from "../../decisions/agent.js";
 import { MockRunner } from "../../runner/mock-runner.js";
 import type { AgentLike } from "../../runner/types.js";
 import { Accumulate } from "../accumulate.js";
@@ -337,27 +338,27 @@ describe("composite descriptions list exactly the children that run", () => {
       asNode(
         new Decision({
           name: "gate",
-          chooser: { mode: "advisor", agent: agent("judge") },
-          prompt: () => "ship it?",
-          branches: { ship: yes, hold: no },
+          decider: new DecisionAgentBuilder("judge").withModel("claude-sonnet").build(),
+          instructions: "ship it?",
+          branches: {
+            ship: { describe: "Ship it", node: yes },
+            hold: { describe: "Hold it", node: no },
+          },
         }),
       ),
     );
     expect(t.description).toMatchObject({
       kind: "decision",
-      facts: { choices: ["ship", "hold"], mode: "advisor", agentName: "judge" },
+      facts: { choices: ["ship", "hold"], decider: "agent", deciderName: "judge", answers: "llm" },
     });
     expect(t.nodeAt("ship")).toBe(yes);
     expect(t.nodeAt("hold")).toBe(no);
-    const inSession = new Decision({
-      chooser: {
-        mode: "in-session",
-        session: () => ({ agent: agent("s"), history: () => [], append: () => {} }),
-      },
-      prompt: () => "",
-      branches: { a: yes, b: no },
+    const byCode = new Decision<unknown, "a" | "b", unknown>({
+      decider: { fn: () => "a" },
+      instructions: "",
+      branches: { a: { describe: "A", node: yes }, b: { describe: "B", node: no } },
     }).describe();
-    expect(inSession.facts).toMatchObject({ mode: "in-session", agentName: null });
+    expect(byCode.facts).toMatchObject({ decider: "fn", deciderName: null });
   });
 });
 

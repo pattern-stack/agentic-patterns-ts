@@ -1,0 +1,38 @@
+{
+  "answers": {
+    "urgency": {
+      "confidence": 0.4649729023334206,
+      "score": 0.7796552909776672,
+      "probabilities": {
+        "1": 0.3465027536672755,
+        "0": 0.4649729023334206,
+        "2": 0.1324204946875198,
+        "3": 0.05610384931178403
+      },
+      "legend": { "2": "Urgent", "0": "Not urgent", "3": "Very urgent", "1": "Somewhat urgent" },
+      "type": "score"
+    },
+    "someone_asleep": {
+      "confidence": 0.8419829170256506,
+      "noul": 0.15801708297434938,
+      "type": "noul"
+    },
+    "action": {
+      "confidence": 0.38604368987517806,
+      "choice": "movie_scene",
+      "probabilities": {
+        "dim_living": 0.34670732857285197,
+        "movie_scene": 0.38604368987517806,
+        "ask_human": 0.2294184528165964,
+        "all_off": 0.03783052873537369
+      },
+      "type": "choice"
+    }
+  },
+  "usage": {
+    "total_tokens": 329,
+    "total_input_tokens": 329,
+    "input_tokens_by_modality": [{ "modality": "text", "tokens": 329 }],
+    "total_output_tokens": 0
+  }
+}

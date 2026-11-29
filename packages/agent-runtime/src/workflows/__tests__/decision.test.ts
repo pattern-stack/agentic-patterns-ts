@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { ZodType } from "zod";
+import { z } from "zod";
+import { DecisionAgent, DecisionAgentBuilder } from "../../decisions/agent.js";
+import { choiceConfidence } from "../../decisions/confidence.js";
+import {
+  type DecisionModel,
+  type DecisionQuestions,
+  DecisionRefusedError,
+  type DecisionRequest,
+} from "../../decisions/types.js";
 import type {
   AgentLike,
   CanonicalMessage,
@@ -8,65 +16,74 @@ import type {
   RunnerProtocol,
   StructuredRunResult,
 } from "../../runner/types.js";
-import { Decision, type DecisionSession } from "../decision.js";
+import { Decision, type DecisionSpec } from "../decision.js";
 import { FunctionStep } from "../function-step.js";
 
-// --- helpers ---------------------------------------------------------------
+// --- fakes -----------------------------------------------------------------
 
-function agent(name: string): AgentLike {
+/**
+ * A decision model that answers the choice question with `probabilities`, its
+ * confidence computed by our formula, and records what it was asked. `refuse`
+ * makes it refuse instead.
+ */
+function fakeModel(
+  probabilities: Record<string, number>,
+  asked: DecisionRequest<DecisionQuestions>[] = [],
+  refuse = false,
+): DecisionModel {
   return {
-    role: { name },
-    getModel: () => "mock",
-    getTools: () => [],
-    renderInitialPrompt: () => `you are ${name}`,
+    provider: "fake",
+    model: "fake-1",
+    ask: async (request) => {
+      asked.push(request as DecisionRequest<DecisionQuestions>);
+      if (refuse) throw new DecisionRefusedError("fake", "safety block");
+      const q = Object.values(request.questions)[0];
+      if (q?.kind !== "choice") throw new Error("the node asks one choice question");
+      const keys = Object.keys(q.options);
+      const ps = keys.map((k) => probabilities[k] ?? 0);
+      const answer = {
+        kind: "choice",
+        choice: keys[ps.indexOf(Math.max(...ps))],
+        probabilities: Object.fromEntries(keys.map((k, i) => [k, ps[i]])),
+        confidence: choiceConfidence(ps),
+      };
+      const key = Object.keys(request.questions)[0]!;
+      return { answers: { [key]: answer } as never, model: "fake-1", usage: { inputTokens: 11 } };
+    },
   };
 }
 
-interface Call {
-  agent: string;
-  message: string;
-  options?: RunOptions;
-}
-
-/**
- * A runner whose runStructured answers `answer` as it is, WITHOUT validating it
- * against the schema, so the tests reach Decision's own check. It carries
- * message history unless told otherwise.
- */
-function choosingRunner(
-  answer: unknown,
-  calls: Call[],
+/** A runner whose runStructured returns `object` as is, recording each call. */
+function structuredRunner(
+  object: unknown,
+  calls: RunOptions[] = [],
   carriesMessageHistory = true,
 ): RunnerProtocol {
   return {
     carriesMessageHistory,
     async run(): Promise<RunResult> {
-      throw new Error("Decision must choose through runStructured");
+      throw new Error("unused");
     },
-    async runStructured<T>(
-      a: AgentLike,
-      message: string,
-      _schema: ZodType<T>,
-      options?: RunOptions,
-    ): Promise<StructuredRunResult<T>> {
-      calls.push({ agent: a.role.name, message, options });
-      const object = answer as T;
+    async runStructured<T>(_a: AgentLike, _m: string, _s: unknown, options?: RunOptions) {
+      if (options) calls.push(options);
       return {
-        response: JSON.stringify(object),
-        inputTokens: 10,
-        outputTokens: 3,
+        response: "",
+        inputTokens: 3,
+        outputTokens: 1,
         toolCallsCount: 0,
         iterations: 1,
         finishReason: "stop",
-        object,
-      };
+        object: object as T,
+      } satisfies StructuredRunResult<T>;
     },
   };
 }
 
-/** Branches that record which one ran. */
+const noRunner = structuredRunner({});
+
+/** The three lighting branches, recording which ran. */
 function branches(ran: string[]) {
-  const branch = (key: string) =>
+  const node = (key: string) =>
     new FunctionStep<{ q: string }, string>({
       name: key,
       fn: ({ q }) => {
@@ -74,153 +91,277 @@ function branches(ran: string[]) {
         return `${key}:${q}`;
       },
     });
-  return { refund: branch("refund"), escalate: branch("escalate"), answer: branch("answer") };
-}
-
-function session(history: CanonicalMessage[], appended: CanonicalMessage[][]): DecisionSession {
   return {
-    agent: agent("support"),
-    history: () => history,
-    append: (turn) => {
-      appended.push([...turn]);
-    },
+    dim: { describe: "Dim the living room", node: node("dim") },
+    scene: { describe: "Run the movie scene", node: node("scene") },
+    ask: { describe: "Unclear; ask first", node: node("ask") },
   };
 }
 
-const transcript: CanonicalMessage[] = [
-  { kind: "request", parts: [{ type: "text", content: "my order never came" }] },
-  { kind: "response", parts: [{ type: "text", content: "sorry, let me check" }] },
-];
+type Spec = DecisionSpec<{ q: string }, "dim" | "scene" | "ask", string>;
+const decision = (
+  spec: Omit<Spec, "branches"> & { branches?: Spec["branches"] },
+  ran: string[] = [],
+) =>
+  new Decision<{ q: string }, "dim" | "scene" | "ask", string>({
+    branches: branches(ran),
+    ...spec,
+  } as Spec);
 
-// --- advisor ---------------------------------------------------------------
+const modelAgent = (
+  probabilities: Record<string, number>,
+  asked: DecisionRequest<DecisionQuestions>[] = [],
+  refuse = false,
+) => new DecisionAgentBuilder("lights").withModel(fakeModel(probabilities, asked, refuse)).build();
 
-describe("Decision, advisor", () => {
-  it("the advisor chooses; only the chosen branch runs; the output carries choice, reason, output", async () => {
-    const calls: Call[] = [];
+// --- the contract, with a decision model -------------------------------------
+
+describe("Decision, with a decision-model agent", () => {
+  it("asks one choice question built from the branches, and runs exactly the chosen one", async () => {
+    const asked: DecisionRequest<DecisionQuestions>[] = [];
     const ran: string[] = [];
-    const triage = new Decision({
-      name: "triage",
-      chooser: { mode: "advisor", agent: agent("triager") },
-      prompt: ({ q }) => `route: ${q}`,
-      branches: branches(ran),
-    });
-    const res = await triage.run(
-      { q: "late order" },
-      { runner: choosingRunner({ choice: "refund", reason: "never arrived" }, calls) },
-    );
-    expect(res.succeeded).toBe(true);
-    expect(res.output).toEqual({
-      choice: "refund",
-      reason: "never arrived",
-      output: "refund:late order",
-    });
-    expect(ran).toEqual(["refund"]);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.agent).toBe("triager");
-    expect(calls[0]?.message).toContain("route: late order");
-    expect(calls[0]?.message).toContain('"refund", "escalate", "answer"');
-    expect(res.totalInputTokens).toBe(10);
-  });
-
-  it("with a session: reads its transcript into the prompt, passes no history, writes nothing", async () => {
-    const calls: Call[] = [];
-    const appended: CanonicalMessage[][] = [];
-    const triage = new Decision({
-      chooser: {
-        mode: "advisor",
-        agent: agent("triager"),
-        session: () => session(transcript, appended),
+    const node = decision(
+      {
+        name: "lights",
+        decider: modelAgent({ dim: 0.1, scene: 0.85, ask: 0.05 }, asked),
+        instructions: "Film night: lights?",
       },
-      prompt: () => "route this conversation",
-      branches: branches([]),
-    });
-    const res = await triage.run(
-      { q: "x" },
-      { runner: choosingRunner({ choice: "escalate", reason: "angry" }, calls) },
+      ran,
     );
+    const res = await node.run({ q: "now" }, { runner: noRunner });
     expect(res.succeeded).toBe(true);
-    expect(calls[0]?.agent).toBe("triager");
-    expect(calls[0]?.message).toContain("User: my order never came");
-    expect(calls[0]?.message).toContain("Assistant: sorry, let me check");
-    expect(calls[0]?.options?.messageHistory).toBeUndefined();
-    expect(appended).toEqual([]);
+    expect(res.output).toMatchObject({
+      choice: "scene",
+      branch: "scene",
+      route: "chosen",
+      probabilities: { dim: 0.1, scene: 0.85, ask: 0.05 },
+      output: "scene:now",
+    });
+    expect(res.output.confidence).toBeCloseTo(choiceConfidence([0.1, 0.85, 0.05]), 10);
+    expect(ran).toEqual(["scene"]);
+    const q = Object.values(asked[0]!.questions)[0]!;
+    expect(q).toMatchObject({
+      kind: "choice",
+      options: {
+        dim: "Dim the living room",
+        scene: "Run the movie scene",
+        ask: "Unclear; ask first",
+      },
+    });
+    expect(asked[0]?.input.text).toBe("Film night: lights?");
+    expect(res.totalInputTokens).toBe(11);
+  });
+
+  it("below minConfidence runs the below branch, keeping the choice and confidence", async () => {
+    const ran: string[] = [];
+    const node = decision(
+      {
+        decider: modelAgent({ dim: 0.4, scene: 0.45, ask: 0.15 }),
+        instructions: "lights?",
+        minConfidence: 0.5,
+        below: "ask",
+      },
+      ran,
+    );
+    const res = await node.run({ q: "x" }, { runner: noRunner });
+    expect(res.output).toMatchObject({ choice: "scene", branch: "ask", route: "below" });
+    expect(res.output.confidence).toBeLessThan(0.5);
+    expect(ran).toEqual(["ask"]);
+  });
+
+  it("at or above minConfidence runs the choice", async () => {
+    const res = await decision({
+      decider: modelAgent({ dim: 0.95, scene: 0.05, ask: 0 }),
+      instructions: "lights?",
+      minConfidence: 0.5,
+      below: "ask",
+    }).run({ q: "x" }, { runner: noRunner });
+    expect(res.output).toMatchObject({ branch: "dim", route: "chosen" });
+  });
+
+  it("a refusal runs the default branch, with no choice", async () => {
+    const ran: string[] = [];
+    const res = await decision(
+      { decider: modelAgent({}, [], true), instructions: "lights?", default: "ask" },
+      ran,
+    ).run({ q: "x" }, { runner: noRunner });
+    expect(res.output).toMatchObject({
+      choice: null,
+      branch: "ask",
+      route: "default",
+      confidence: null,
+    });
+    expect(ran).toEqual(["ask"]);
+  });
+
+  it("a refusal without a default fails the node; no branch runs", async () => {
+    const ran: string[] = [];
+    const res = await decision(
+      { decider: modelAgent({}, [], true), instructions: "lights?" },
+      ran,
+    ).run({ q: "x" }, { runner: noRunner });
+    expect(res.succeeded).toBe(false);
+    expect(res.error).toBeInstanceOf(Error);
+    expect(ran).toEqual([]);
+  });
+
+  it("facts are checked by the agent's schema; a mismatch fails before the model is asked", async () => {
+    const asked: DecisionRequest<DecisionQuestions>[] = [];
+    const agent = new DecisionAgentBuilder("lights")
+      .withModel(fakeModel({ dim: 1 }, asked))
+      .withFacts(z.object({ tv: z.enum(["on", "off"]) }))
+      .build();
+    const bad = await decision({
+      decider: agent,
+      instructions: "x",
+      facts: () => ({ tv: "loud" }),
+    }).run({ q: "x" }, { runner: noRunner });
+    expect(bad.succeeded).toBe(false);
+    expect(asked).toEqual([]);
+    const good = await decision({
+      decider: agent,
+      instructions: "x",
+      facts: () => ({ tv: "on" }),
+    }).run({ q: "x" }, { runner: noRunner });
+    expect(good.succeeded).toBe(true);
+    expect(asked[0]?.input.facts).toEqual({ tv: "on" });
   });
 });
 
-// --- in-session ------------------------------------------------------------
+// --- an LLM agent, in-session, advisor -------------------------------------
 
-describe("Decision, in-session", () => {
-  it("the session's agent chooses with the transcript as history, and the turn joins the session", async () => {
-    const calls: Call[] = [];
-    const appended: CanonicalMessage[][] = [];
-    const triage = new Decision({
-      chooser: { mode: "in-session", session: () => session(transcript, appended) },
-      prompt: () => "what next?",
-      branches: branches([]),
-    });
-    const res = await triage.run(
+describe("Decision, with an LLM decision agent", () => {
+  const llm = () => new DecisionAgentBuilder("lights-llm").withModel("claude-sonnet").build();
+
+  it("chooses with no probabilities and a null confidence", async () => {
+    const res = await decision({ decider: llm(), instructions: "lights?" }).run(
       { q: "x" },
-      { runner: choosingRunner({ choice: "answer", reason: "simple" }, calls) },
+      { runner: structuredRunner({ decision: "dim" }) },
     );
-    expect(res.succeeded).toBe(true);
-    expect(calls[0]?.agent).toBe("support");
-    expect(calls[0]?.options?.messageHistory).toEqual(transcript);
+    expect(res.output).toMatchObject({
+      choice: "dim",
+      branch: "dim",
+      route: "chosen",
+      confidence: null,
+    });
+    expect(res.output.probabilities).toBeUndefined();
+  });
+
+  it("takes below whenever a threshold is set, since it has no confidence", async () => {
+    const res = await decision({
+      decider: llm(),
+      instructions: "lights?",
+      minConfidence: 0.1,
+      below: "ask",
+    }).run({ q: "x" }, { runner: structuredRunner({ decision: "dim" }) });
+    expect(res.output).toMatchObject({ choice: "dim", branch: "ask", route: "below" });
+  });
+
+  it("an answer outside the branches runs the default", async () => {
+    const res = await decision({ decider: llm(), instructions: "lights?", default: "ask" }).run(
+      { q: "x" },
+      { runner: structuredRunner({ decision: "teleport" }) },
+    );
+    expect(res.output).toMatchObject({ choice: null, branch: "ask", route: "default" });
+  });
+
+  it("in-session: the session's agent decides and its turn joins the session", async () => {
+    const appended: (readonly CanonicalMessage[])[] = [];
+    const transcript: CanonicalMessage[] = [
+      { kind: "request", parts: [{ type: "text", content: "film night" }] },
+    ];
+    const calls: RunOptions[] = [];
+    const steward: AgentLike = {
+      role: { name: "steward" },
+      getModel: () => "claude-sonnet",
+      getTools: () => [],
+      renderInitialPrompt: () => "you are the steward",
+    };
+    const res = await decision({
+      decider: DecisionAgent.fromAgent(steward, {
+        session: { history: () => transcript, append: (t) => void appended.push(t) },
+      }),
+      instructions: "lights?",
+    }).run({ q: "x" }, { runner: structuredRunner({ decision: "scene" }, calls) });
+    expect(res.output.branch).toBe("scene");
+    expect(calls[0]?.messageHistory).toEqual(transcript);
     expect(appended).toHaveLength(1);
-    expect(appended[0]?.[0]?.kind).toBe("request");
-    expect(appended[0]?.[1]?.parts[0]?.content).toBe(
-      JSON.stringify({ choice: "answer", reason: "simple" }),
-    );
   });
-});
 
-// --- the runner capability, hooks ------------------------------------------
-
-describe("Decision, in-session on a runner that drops message history", () => {
-  it("is refused with a reason; nothing is asked and nothing appended", async () => {
-    const calls: Call[] = [];
-    const appended: CanonicalMessage[][] = [];
-    const triage = new Decision({
-      chooser: { mode: "in-session", session: () => session(transcript, appended) },
-      prompt: () => "what next?",
-      branches: branches([]),
-    });
-    const res = await triage.run(
-      { q: "x" },
-      { runner: choosingRunner({ choice: "answer", reason: "r" }, calls, false) },
-    );
+  it("in-session on a runner that drops message history fails, appending nothing", async () => {
+    const appended: unknown[] = [];
+    const steward: AgentLike = {
+      role: { name: "steward" },
+      getModel: () => "m",
+      getTools: () => [],
+      renderInitialPrompt: () => "",
+    };
+    const res = await decision({
+      decider: DecisionAgent.fromAgent(steward, {
+        session: { history: () => [], append: (t) => void appended.push(t) },
+      }),
+      instructions: "lights?",
+      default: "ask",
+    }).run({ q: "x" }, { runner: structuredRunner({ decision: "dim" }, [], false) });
     expect(res.succeeded).toBe(false);
     expect(res.error?.message).toMatch(/carriesMessageHistory/);
-    expect(calls).toEqual([]);
     expect(appended).toEqual([]);
   });
 
-  it("the advisor mode works on such a runner", async () => {
-    const triage = new Decision({
-      chooser: { mode: "advisor", agent: agent("triager"), session: () => session(transcript, []) },
-      prompt: () => "route",
-      branches: branches([]),
-    });
-    const res = await triage.run(
-      { q: "x" },
-      { runner: choosingRunner({ choice: "answer", reason: "r" }, [], false) },
-    );
-    expect(res.succeeded).toBe(true);
+  it("an advisor reads the node's session, untouched", async () => {
+    const asked: DecisionRequest<DecisionQuestions>[] = [];
+    const appended: unknown[] = [];
+    await decision({
+      decider: modelAgent({ ask: 1 }, asked),
+      instructions: "lights?",
+      session: () => ({
+        history: () => [{ kind: "request", parts: [{ type: "text", content: "who is asleep?" }] }],
+        append: (t) => void appended.push(t),
+      }),
+    }).run({ q: "x" }, { runner: noRunner });
+    expect(asked[0]?.input.text).toContain("User: who is asleep?");
+    expect(appended).toEqual([]);
   });
 });
 
-describe("Decision, pattern hooks", () => {
-  it("fires start, the choose step, the branch step and complete", async () => {
+// --- code ----------------------------------------------------------------------
+
+describe("Decision, with a code decider", () => {
+  it("decides from the input and facts; a confidence it gives meets the threshold", async () => {
+    const res = await decision({
+      decider: {
+        fn: (_input, facts) => ({
+          choice: (facts as { tv: string }).tv === "on" ? "scene" : "dim",
+          confidence: 0.9,
+        }),
+      },
+      instructions: "lights?",
+      facts: () => ({ tv: "on" }),
+      minConfidence: 0.5,
+      below: "ask",
+    }).run({ q: "x" }, { runner: noRunner });
+    expect(res.output).toMatchObject({ choice: "scene", route: "chosen", confidence: 0.9 });
+  });
+
+  it("an answer outside the branches fails without a default", async () => {
+    const res = await decision({ decider: { fn: () => "nope" as never }, instructions: "x" }).run(
+      { q: "x" },
+      { runner: noRunner },
+    );
+    expect(res.succeeded).toBe(false);
+    expect(res.error?.message).toMatch(/not one of "dim", "scene", "ask"/);
+  });
+});
+
+// --- hooks, construction, describe -------------------------------------------
+
+describe("Decision, hooks", () => {
+  it("fires start, the decide step, the branch step and complete", async () => {
     const events: string[] = [];
-    const triage = new Decision({
-      name: "triage",
-      chooser: { mode: "advisor", agent: agent("triager") },
-      prompt: () => "route",
-      branches: branches([]),
-    });
-    await triage.run(
+    await decision({ name: "lights", decider: { fn: () => "dim" }, instructions: "x" }).run(
       { q: "x" },
       {
-        runner: choosingRunner({ choice: "refund", reason: "r" }, []),
+        runner: noRunner,
         hooks: {
           onPatternStart: (e) => void events.push(`start:${e.patternName}`),
           onStepStart: (e) => void events.push(`step:${e.stepIndex}:${e.stepName}`),
@@ -230,110 +371,88 @@ describe("Decision, pattern hooks", () => {
       },
     );
     expect(events).toEqual([
-      "start:triage",
-      "step:0:choose",
-      "done:0:choose",
-      "step:1:refund",
-      "done:1:refund",
+      "start:lights",
+      "step:0:decide",
+      "done:0:decide",
+      "step:1:dim",
+      "done:1:dim",
       "complete:true",
     ]);
   });
 });
 
-// --- failure and refusal ---------------------------------------------------
-
-describe("Decision, failures", () => {
-  it("an answer outside the choices fails on Decision's own check (the runner did not validate); no branch runs", async () => {
-    const ran: string[] = [];
-    const triage = new Decision({
-      chooser: { mode: "advisor", agent: agent("triager") },
-      prompt: () => "route",
-      branches: branches(ran),
-    });
-    const res = await triage.run(
-      { q: "x" },
-      { runner: choosingRunner({ choice: "teleport", reason: "?" }, []) },
-    );
-    expect(res.succeeded).toBe(false);
-    expect(res.error?.message).toMatch(/not one of "refund", "escalate", "answer"/);
-    expect(ran).toEqual([]);
-  });
-
-  it("in-session, an invalid answer appends nothing to the session", async () => {
-    const appended: CanonicalMessage[][] = [];
-    const triage = new Decision({
-      chooser: { mode: "in-session", session: () => session(transcript, appended) },
-      prompt: () => "route",
-      branches: branches([]),
-    });
-    const res = await triage.run(
-      { q: "x" },
-      { runner: choosingRunner({ choice: "teleport", reason: "?" }, []) },
-    );
-    expect(res.succeeded).toBe(false);
-    expect(appended).toEqual([]);
-  });
-
-  it("refuses in-session without a session source, at construction", () => {
+describe("Decision, construction", () => {
+  const fn = { fn: () => "dim" as const };
+  it("refuses fewer than two branches, a bad decider, and an inconsistent threshold", () => {
     expect(
       () =>
         new Decision({
-          chooser: { mode: "in-session" } as never,
-          prompt: () => "",
-          branches: { a: new FunctionStep({ fn: () => 1 }), b: new FunctionStep({ fn: () => 2 }) },
-        }),
-    ).toThrow(/in-session needs a session source/);
-  });
-
-  it("a failing branch fails the node", async () => {
-    const triage = new Decision({
-      chooser: { mode: "advisor", agent: agent("triager") },
-      prompt: () => "route",
-      branches: {
-        ok: new FunctionStep({ fn: () => 1 }),
-        boom: new FunctionStep<{ q: string }, number>({
-          fn: () => {
-            throw new Error("branch broke");
-          },
-        }),
-      },
-    });
-    const res = await triage.run(
-      { q: "x" },
-      { runner: choosingRunner({ choice: "boom", reason: "r" }, []) },
-    );
-    expect(res.succeeded).toBe(false);
-    expect(res.error?.message).toBe("branch broke");
-  });
-
-  it("refuses fewer than two branches, and an unknown mode, at construction", () => {
-    expect(
-      () =>
-        new Decision({
-          chooser: { mode: "advisor", agent: agent("a") },
-          prompt: () => "",
-          branches: { only: new FunctionStep({ fn: () => 1 }) },
+          decider: fn,
+          instructions: "x",
+          branches: { dim: { describe: "d", node: new FunctionStep({ fn: () => 1 }) } },
         }),
     ).toThrow(/at least two branches/);
-    expect(
-      () =>
-        new Decision({
-          chooser: { mode: "oracle", agent: agent("a") } as never,
-          prompt: () => "",
-          branches: { a: new FunctionStep({ fn: () => 1 }), b: new FunctionStep({ fn: () => 2 }) },
-        }),
-    ).toThrow(/'in-session', 'advisor'/);
+    expect(() => decision({ decider: {} as never, instructions: "x" })).toThrow(
+      /a decider is a DecisionAgent or \{ fn \}/,
+    );
+    expect(() => decision({ decider: fn, instructions: "x", minConfidence: 0.5 })).toThrow(
+      /needs a below/,
+    );
+    expect(() => decision({ decider: fn, instructions: "x", below: "ask" })).toThrow(
+      /needs a minConfidence/,
+    );
+    expect(() => decision({ decider: fn, instructions: "x", default: "nope" as never })).toThrow(
+      /is not a branch/,
+    );
+    expect(() =>
+      decision({ decider: fn, instructions: "x", minConfidence: 2, below: "ask" }),
+    ).toThrow(/between 0 and 1/);
+  });
+});
+
+describe("Decision, describe()", () => {
+  it("records the decider's kind and name, the threshold, below, default and the facts schema; never facts' values", () => {
+    const agent = new DecisionAgentBuilder("lights")
+      .withModel(fakeModel({}))
+      .withFacts(z.object({ tv: z.string() }))
+      .build();
+    const d = decision({
+      name: "lights",
+      decider: agent,
+      instructions: "Film night: lights?",
+      facts: () => ({ tv: "secret-value" }),
+      minConfidence: 0.6,
+      below: "ask",
+      default: "ask",
+    }).describe();
+    expect(d.facts).toMatchObject({
+      choices: ["dim", "scene", "ask"],
+      descriptions: {
+        dim: "Dim the living room",
+        scene: "Run the movie scene",
+        ask: "Unclear; ask first",
+      },
+      decider: "agent",
+      deciderName: "lights",
+      answers: "decision-model",
+      model: "fake/fake-1",
+      instructions: "Film night: lights?",
+      minConfidence: 0.6,
+      below: "ask",
+      default: "ask",
+      factsSchema: { type: "object" },
+    });
+    expect(JSON.stringify(d)).not.toContain("secret-value");
+    expect(d.children.map((c) => c.key)).toEqual(["dim", "scene", "ask"]);
   });
 
-  it("a runner without runStructured fails the node with a reason", async () => {
-    const triage = new Decision({
-      chooser: { mode: "advisor", agent: agent("a") },
-      prompt: () => "",
-      branches: { a: new FunctionStep({ fn: () => 1 }), b: new FunctionStep({ fn: () => 2 }) },
+  it("a code decider records kind fn and no name", () => {
+    const d = decision({ decider: { fn: () => "dim" }, instructions: (i) => i.q }).describe();
+    expect(d.facts).toMatchObject({
+      decider: "fn",
+      deciderName: null,
+      instructions: null,
+      minConfidence: null,
     });
-    const bare: RunnerProtocol = { run: async () => ({}) as RunResult };
-    const res = await triage.run({}, { runner: bare });
-    expect(res.succeeded).toBe(false);
-    expect(res.error?.message).toMatch(/runStructured/);
   });
 });
