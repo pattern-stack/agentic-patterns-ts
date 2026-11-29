@@ -95,6 +95,9 @@ const EMPTY_CANCELLED_ACCOUNTING: HarnessRunAccounting = Object.freeze({
 export abstract class CodingAgentRunner<TAgent extends AgentLike = AgentLike>
   implements RunnerProtocol
 {
+  /** A harness keeps its own session and drops `options.messageHistory` (see create-runner.ts). */
+  readonly carriesMessageHistory = false;
+
   protected _eventBus: AgentEventBus | undefined;
 
   constructor(eventBus?: AgentEventBus) {

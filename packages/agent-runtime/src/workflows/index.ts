@@ -24,6 +24,36 @@ export type {
 } from "./node.js";
 
 export {
+  NODE_KINDS,
+  type NodeKind,
+  type NodeFactsByKind,
+  type NodeChild,
+  type NodeDescription,
+  type StageFacts,
+  type DescribeScope,
+  type DescribedTree,
+  type JsonValue,
+  type JsonSchema,
+  NodeNotDescribableError,
+  describeNode,
+  describeTree,
+} from "./describe.js";
+
+export {
+  DECIDER_KINDS,
+  DECISION_ROUTES,
+  type DeciderKind,
+  type DecisionRoute,
+  type Decider,
+  type FnDecider,
+  type FnDecision,
+  type DecisionBranch,
+  type DecisionSpec,
+  type DecisionOutput,
+  Decision,
+} from "./decision.js";
+
+export {
   type Slot,
   type ScratchpadReader,
   type ScratchpadAccess,

@@ -104,6 +104,8 @@ export class NodeToolbox extends Toolbox {
   readonly name: string;
   readonly description: string;
   readonly tools: Record<string, ToolDefinition>;
+  /** The node behind each tool, by tool name: what a coordinator's `describe()` lists as its team. */
+  readonly members: Readonly<Record<string, Node<unknown, unknown>>>;
 
   constructor(opts: {
     name: string;
@@ -124,6 +126,14 @@ export class NodeToolbox extends Toolbox {
         toolName,
         nodeTool(spec, opts.runner, opts.scratchpad, opts.deps),
       ]),
+    );
+    this.members = Object.freeze(
+      Object.fromEntries(
+        Object.entries(opts.tools).map(([toolName, spec]) => [
+          toolName,
+          spec.node as Node<unknown, unknown>,
+        ]),
+      ),
     );
   }
 }

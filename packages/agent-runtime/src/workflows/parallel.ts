@@ -11,6 +11,7 @@
 
 import type { PatternHooks } from "./base.js";
 import type { Consolidate } from "./consolidate.js";
+import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
 import type { Node, NodeOutcome, NodeResult, NodeRunContext } from "./node.js";
 import { type Scratchpad, createScratchpad } from "./slot.js";
 
@@ -60,6 +61,20 @@ export class Parallel<TIn, TBranch, TC = TBranch[]> implements Node<TIn, TC> {
     this.name = opts?.name;
     this.consolidate = opts?.consolidate;
     this.maxConcurrency = opts?.maxConcurrency;
+  }
+
+  /** Its branches, each under its name; a repeated name gets `#<position>`. */
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
+    return scope.self(
+      this,
+      "parallel",
+      this.name ?? "Parallel",
+      {
+        ...(this.maxConcurrency !== undefined ? { maxConcurrency: this.maxConcurrency } : {}),
+        consolidates: this.consolidate !== undefined,
+      },
+      scope.children(this.branches.map((b) => ({ key: b.name, node: b.node }))),
+    );
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<ParallelResult<TC>> {

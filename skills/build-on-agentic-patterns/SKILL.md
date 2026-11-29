@@ -1,6 +1,6 @@
 ---
 name: build-on-agentic-patterns
-description: How to build agents and products on the @agentic-patterns framework — register agents the convention way (`ap` discovers any Agent exported from an `agents/<name>/agent.ts`), treat the framework as a compositional algebra (Capability = Toolbox+Manual+Playbook; Role = Persona+Judgments+Capabilities+Responsibilities), declare per-conversation identity via SessionScope (requireScope/readScope in tools, Awareness.fromScope for prompt identity), and compose multiple steps/agents through the typed Node layer (AgentStep/FunctionStep, the sequentialAgent/parallelAgent stage sugar with typed emit + input:'prior', Sequential/Parallel/FanOut/Loop, Scratchpad, agent-as-tool, CoordinatorStep) — not a prompt-assembly library. Use when scaffolding or extending an agent, toolbox, capability, playbook, manual, or role, when wiring a multi-step workflow or a model-driven coordinator over subagents, when an agent "doesn't show up" in `ap playground`, or when a build "isn't working" (tools no-op, prompt edits do nothing, an agent is one giant mission string).
+description: How to build agents and products on the @agentic-patterns framework — register agents the convention way (`ap` discovers any Agent exported from an `agents/<name>/agent.ts`), treat the framework as a compositional algebra (Capability = Toolbox+Manual+Playbook; Role = Persona+Judgments+Capabilities+Responsibilities), declare per-conversation identity via SessionScope (requireScope/readScope in tools, Awareness.fromScope for prompt identity), and compose multiple steps/agents through the typed Node layer (AgentStep/FunctionStep, the sequentialAgent/parallelAgent stage sugar with typed emit + input:'prior', Sequential/Parallel/FanOut/Loop, Scratchpad, agent-as-tool, CoordinatorStep, DecisionAgent and the Decision node over declared branches, decision models with probabilities, describe() for walking a tree) — not a prompt-assembly library. Use when scaffolding or extending an agent, toolbox, capability, playbook, manual, or role, when wiring a multi-step workflow or a model-driven coordinator over subagents, when an agent "doesn't show up" in `ap playground`, or when a build "isn't working" (tools no-op, prompt edits do nothing, an agent is one giant mission string).
 when_to_use: "build an agent on agentic-patterns", "register / discover an agent", "my agent doesn't show up in the playground / `ap agents`", "point ap at a folder of agents", "add a toolbox / capability / playbook / manual / role", "scaffold a new agent project", "compose a workflow / pipeline of steps", "make a coordinator that routes to subagents", "agent-as-a-tool", "my tools aren't firing", "the model says the tool errored", "where does this prompt text go", "declare a session scope / per-user config", "requireScope threw ScopeUnavailableError", "instantiateDefaults is deprecated, what replaces it", working in a repo that imports @pattern-stack/agentic-core or @pattern-stack/agentic-runtime.
 # --- SDLC metadata (documentation only; not consumed by the Claude Code runtime) ---
 status: active
@@ -289,12 +289,76 @@ Because it's a `Node`, it composes like any other: a coordinator can be a `Seque
 - `CoordinatorStep` takes a **core `Agent`** (not the minimal `AgentLike`), because the team is wired into its real `Role` so it is both *advertised* to the model and *executable*. The call-site just passes the agent — `withTeamCapability` does the wiring for you.
 - **Reframe for product graphs:** a generator stream is usually a **deterministic workflow** (writer/planner/repair = fixed `AgentStep`s), and only the *top* coordinator does dynamic routing. Don't make everything a coordinator.
 
+### Decision agents and the Decision node (pick one of declared branches)
+
+A **`DecisionAgent`** answers typed questions; it doesn't write. Build it inline from the same atoms as an agent,
+with no Role and no tools. It's found by `ap` and named in traces like an agent:
+
+```ts
+const lights = new DecisionAgentBuilder("lights")
+  .withPersona(persona)                 // LLM system prompt only; a decision model never sees it
+  .withBackground(background)
+  .withAwareness(Awareness.fromScope(scope, (s) => `Home: ${s.home}`))
+  .withJudgments([sleepRules])
+  .withMission(mission)
+  .withModel(decisionModel({ provider: "typesafe", apiKey: process.env.TYPESAFE_API_KEY! }))  // or "claude-sonnet"
+  .withFacts(z.object({ tv: z.enum(["on", "off"]), people: z.number() }))
+  .build();
+```
+
+- **With a decision model** (`decisionModel({ provider: "typesafe" | "gemini" })`, rows of `DECISION_PROVIDERS`),
+  answers come back with probabilities. Confidence is computed by the framework with one formula over them, never
+  taken from the provider.
+- **With an LLM model id**, it answers through the runner's structured output, with no probabilities (`confidence:
+  null`).
+- **In-session** is `DecisionAgent.fromAgent(sessionAgent, { session })`: the session's agent answers under its own
+  prompt (never with its tools) and its turn joins the session. It needs a runner with `carriesMessageHistory: true`, which `AgentRunner`
+  has and the Claude Code runners don't.
+- **An advisor** is a decision agent handed the session to read.
+
+The **`Decision`** node routes between branches declared up front, and exactly one runs:
+
+```ts
+const choose = new Decision({
+  decider: lights,                                         // or { fn: (input, facts) => "dim" }
+  instructions: "Film night: what should the lights do?",
+  branches: {
+    dim:   { describe: "Dim the living room", node: dimNode },
+    scene: { describe: "Run the movie scene", node: sceneNode },
+    ask:   { describe: "Unclear; ask first",  node: askNode },
+  },
+  facts: (input) => ({ tv: input.tv, people: input.people }),
+  minConfidence: 0.6, below: "ask",                        // unsure → ask
+  default: "ask",                                          // refused / no usable answer → ask
+});
+// → { choice, branch, route: "chosen" | "below" | "default", confidence, probabilities?, output }
+```
+
+- An LLM decider has no confidence, so it takes `below` whenever a threshold is set.
+- `describe()` records the decider's kind and name, the threshold, `below`, `default` and the facts schema, never
+  the facts' values.
+- ADR 0012 has the reasoning, including the open question of how decision agents will share a role's persona,
+  background and judgments with acting agents (deliberately not solved yet).
+
+### `describe()`: walking a tree
+
+Every built-in node has `describe()`. `describeTree(root)` returns `{ description, paths, nodeAt(path) }`:
+- **`description`** is plain JSON (`{ kind, name, path, runsAlone, children, facts }`), safe to store. `kind` comes
+  from `NODE_KINDS`, `facts` are typed per kind, and output schemas appear as JSON Schema.
+- **`nodeAt(path)`** returns the live node to run.
+
+Stages of `sequentialAgent` / `parallelAgent` carry their stage facts (slot, input, reads, writes, retry, stop,
+onEmit). An `asAgent` pipeline is described through, as the child `pipeline`. Use it for a graph view, a static
+check, or a host that runs each node as its own durable step. A node without `describe()` is refused by name and
+path; your own `Node` can describe itself as kind `custom` (`scope.self(this, "custom", name, { type, data })`).
+
 ### Choosing the shape
 
 | You have | Use |
 |---|---|
 | Fixed steps, known order | `sequentialAgent` / `parallelAgent` (the stage sugar — typed emit, shared pad, per-stage executors); drop to raw `Sequential`/`FanOut` for hand-wired output→input seams or dynamic-N fan-out |
-| LLM must pick among specialists | `CoordinatorStep` / `delegateTo` — call-and-return routing |
+| Something must pick ONE of a known set of paths | `Decision` with a `DecisionAgent` (decision model: probabilities; LLM: none) or `{ fn }`; declared branches, one runs, the others are visible to a host |
+| LLM must delegate open-endedly (call specialists as needed, any order) | `CoordinatorStep` / `delegateTo` — call-and-return routing |
 | Concurrent peers, NO single owner | the async `AgencyRuntime` swarm — choreography, not orchestration; the one mechanism *outside* the Node type, so reach for it last |
 
 ## Deeper references

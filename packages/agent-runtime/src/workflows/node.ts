@@ -14,6 +14,7 @@ import type { AgentEventBus } from "../events/agent-event-bus.js";
 import type { RunResult, RunnerProtocol, ToolExecutor } from "../runner/types.js";
 import type { PatternHooks } from "./base.js";
 import type { DepReader } from "./deps.js";
+import type { DescribeScope, NodeDescription } from "./describe.js";
 import type { Scratchpad } from "./slot.js";
 
 // ---------------------------------------------------------------------------
@@ -144,4 +145,13 @@ export interface NodeOutcome<TOut> {
 export interface Node<TIn, TOut> {
   readonly name?: string;
   run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<TOut>>;
+  /**
+   * This node as plain JSON data: its kind, name, path, declared facts and
+   * children (`describe.ts`). `scope` places it in a tree: read a tree with
+   * `describeTree` / `describeNode`, which pass it. Every built-in node
+   * implements it (and may also be called bare, as a root). A user's own node
+   * may leave it out, or describe itself as kind `custom`; `describeTree` then
+   * refuses a node without one, by name and path.
+   */
+  describe?(scope: DescribeScope): NodeDescription;
 }

@@ -77,7 +77,16 @@ import type { AgentEvent } from "../events/types.js";
 import { createEvent } from "../events/types.js";
 import type { AgentLike } from "../runner/agent-runner.js";
 import { createToolboxExecutor } from "../runner/toolbox-executor.js";
-import { AgentStep } from "./agent-step.js";
+import { AgentStep, isStringSchema } from "./agent-step.js";
+import { isPromotedAgent } from "./as-agent.js";
+import {
+  type DescribeScope,
+  type NodeChild,
+  type NodeDescription,
+  type StageFacts,
+  jsonSchemaOf,
+  rootScope,
+} from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { ObservedScratchpad } from "./observed-scratchpad.js";
 import { retry } from "./retry.js";
@@ -398,6 +407,80 @@ export function assertingNode(
   };
 }
 
+/** The stage fields a description reads (both builders' stage specs have this shape). */
+interface DescribedStage {
+  readonly agent?: AgentLike;
+  // biome-ignore lint/suspicious/noExplicitAny: a stage node's input is the pipeline's (see AgentStageSpec.node).
+  readonly node?: Node<any, unknown>;
+  readonly input?: "pipeline" | "prior";
+  readonly output?: ZodType<unknown>;
+  readonly maxIterations?: number;
+  readonly retry?: number;
+  readonly reads?: ReadonlyArray<{ readonly key: string }>;
+  readonly writes?: ReadonlyArray<{ readonly key: string }>;
+  readonly stop?: unknown;
+  readonly onEmit?: unknown;
+}
+
+/**
+ * One stage as a described child, with its stage facts. A node stage is its
+ * node's own description. An agent stage is an `agent` description that runs
+ * only inside its composite (`runsAlone: false`): its prompt reads the
+ * pipeline's shared emissions. A stage with `retry` is a `retry` child (it is
+ * built at run time, so it too runs only inside its composite) whose `body` is
+ * the leaf.
+ */
+export function stageChild(
+  scope: DescribeScope,
+  key: string,
+  spec: DescribedStage,
+  slot: string,
+): NodeChild {
+  const { agent, node, output } = spec;
+  const retry = spec.retry ?? 0;
+  const stage: StageFacts = {
+    slot,
+    ...(spec.input !== undefined ? { input: spec.input } : {}),
+    reads: (spec.reads ?? []).map((r) => r.key),
+    writes: (spec.writes ?? []).map((w) => w.key),
+    ...(node !== undefined && output !== undefined ? { outputCheck: jsonSchemaOf(output) } : {}),
+    retry,
+    stops: spec.stop !== undefined,
+    onEmit: spec.onEmit !== undefined,
+  };
+  const leaf = (at: DescribeScope, leafKey: string, facts?: StageFacts): NodeChild => {
+    if (node !== undefined) return at.child(leafKey, node, facts);
+    const seated = agent as AgentLike;
+    const promoted = isPromotedAgent(seated);
+    return at.inner(
+      leafKey,
+      "agent",
+      key,
+      {
+        agentName: seated.role.name,
+        ...(output !== undefined && !isStringSchema(output)
+          ? { outputSchema: jsonSchemaOf(output) }
+          : {}),
+        ...(spec.maxIterations !== undefined ? { maxIterations: spec.maxIterations } : {}),
+        promoted,
+      },
+      facts,
+      promoted ? (s) => [s.child("pipeline", seated.__promotedNode)] : undefined,
+    );
+  };
+  if (retry > 0) {
+    return scope.wrapper(
+      key,
+      "retry",
+      `${key}:retry`,
+      { maxAttempts: retry + 1 },
+      (s) => [leaf(s, "body")],
+      stage,
+    );
+  }
+  return leaf(scope, key, stage);
+}
+
 // ---------------------------------------------------------------------------
 // The primitive
 // ---------------------------------------------------------------------------
@@ -554,8 +637,17 @@ export function sequentialAgent(
     for (const w of specs[i]?.writes ?? []) declaredSoFar.add(w.key);
   }
 
-  return {
+  const composite: Node<unknown, unknown> = {
     name: opts.name ?? "sequential-agents",
+    /** One child per stage, in order, each with its stage facts (`stageChild`). */
+    describe: (scope: DescribeScope = rootScope()): NodeDescription =>
+      scope.self(
+        composite,
+        "sequential-agents",
+        opts.name ?? "sequential-agents",
+        opts.emit !== undefined ? { emit: opts.emit } : {},
+        specs.map((spec, i) => stageChild(scope, names[i]!, spec, emissionSlots[i]!.key)),
+      ),
     async run(input: unknown, ctx: NodeRunContext): Promise<NodeResult<unknown>> {
       const scratchpad = ctx.scratchpad ?? createScratchpad();
       const render = opts.render ?? renderPriorEmission;
@@ -830,4 +922,5 @@ export function sequentialAgent(
       return finish(null);
     },
   };
+  return composite;
 }
