@@ -12,7 +12,7 @@
  * ADDITIVE: new file.
  */
 
-import { type NodeDescription, nodeDescription } from "./describe.js";
+import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { type ScratchpadAccess, createScratchpad } from "./slot.js";
 
@@ -51,8 +51,8 @@ export class FunctionStep<TIn, TOut> implements Node<TIn, TOut> {
   }
 
   /** A leaf: deterministic glue, nothing declared beyond its name. */
-  describe(): NodeDescription {
-    return nodeDescription("function", this.name ?? "FunctionStep", {}, [], this);
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
+    return scope.self(this, "function", this.name ?? "FunctionStep", {});
   }
 
   async run(input: TIn, ctx: NodeRunContext): Promise<NodeResult<TOut>> {

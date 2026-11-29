@@ -31,6 +31,7 @@ import {
 
 import { AgentStep } from "./agent-step.js";
 import type { AgentLike, PatternContext, PatternProtocol } from "./base.js";
+import { type DescribeScope, type NodeDescription, rootScope } from "./describe.js";
 import { FunctionStep } from "./function-step.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { Parallel, type ParallelBranch } from "./parallel.js";
@@ -93,16 +94,29 @@ class ConfigStep implements Node<PatternContext, PatternContext> {
   readonly name?: string;
   private readonly agentStep: AgentStep<PatternContext, string>;
   private readonly outputKey?: string;
+  private readonly agentName: string;
+  private readonly maxIterations?: number;
 
   constructor(step: ResolvedStep) {
     this.name = step.name;
     this.outputKey = step.outputKey;
+    this.agentName = step.agent.role.name;
+    this.maxIterations = step.maxIterations;
     this.agentStep = new AgentStep<PatternContext, string>({
       name: step.name,
       agent: step.agent,
       maxIterations: step.maxIterations,
       // No `output` schema → AgentStep takes the legacy raw-text path.
       prompt: (input) => renderTemplate(step.template, input),
+    });
+  }
+
+  /** A leaf: its agent, and where its text lands in the threaded bag. */
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
+    return scope.self(this, "config-step", this.name ?? this.agentName, {
+      agentName: this.agentName,
+      ...(this.outputKey !== undefined ? { outputKey: this.outputKey } : {}),
+      ...(this.maxIterations !== undefined ? { maxIterations: this.maxIterations } : {}),
     });
   }
 

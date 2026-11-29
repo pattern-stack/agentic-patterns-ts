@@ -16,8 +16,9 @@ import { ZodString, type ZodType } from "zod";
 import type { AgentLike } from "../runner/agent-runner.js";
 import { deriveToolboxExecutor } from "../runner/toolbox-executor.js";
 import type { RunOptions, RunnerProtocol } from "../runner/types.js";
+import { isPromotedAgent } from "./as-agent.js";
 import { applyStepModel } from "./base.js";
-import { type NodeDescription, nodeDescription } from "./describe.js";
+import { type DescribeScope, type NodeDescription, jsonSchemaOf, rootScope } from "./describe.js";
 import type { Node, NodeResult, NodeRunContext } from "./node.js";
 import { type ScratchpadReader, createScratchpad } from "./slot.js";
 
@@ -89,7 +90,8 @@ export interface AgentStepSpec<TIn, TOut = string> {
 // ---------------------------------------------------------------------------
 
 /** `z.string()` (and only that) takes the raw-text path. */
-function isStringSchema(schema: ZodType<unknown>): boolean {
+/** A plain-text output (`z.string()`): the raw-text path, not structured output. Shared with the stage builders. */
+export function isStringSchema(schema: ZodType<unknown>): boolean {
   return schema instanceof ZodString;
 }
 
@@ -109,20 +111,28 @@ export class AgentStep<TIn, TOut = string> implements Node<TIn, TOut> {
     this.name = spec.name;
   }
 
-  /** A leaf: its agent's name, and the output schema when the output is structured. */
-  describe(): NodeDescription {
+  /**
+   * A leaf: its agent's name, and the output schema (as JSON Schema) when the
+   * output is structured. A promoted pipeline (`asAgent`) is described through:
+   * its subtree is the child `pipeline`.
+   */
+  describe(scope: DescribeScope = rootScope()): NodeDescription {
     const { agent, output, model, maxIterations } = this.spec;
-    return nodeDescription(
+    const promoted = isPromotedAgent(agent);
+    return scope.self(
+      this,
       "agent",
       this.name ?? agent.role.name,
       {
         agentName: agent.role.name,
-        ...(output !== undefined && !isStringSchema(output) ? { output } : {}),
+        ...(output !== undefined && !isStringSchema(output)
+          ? { outputSchema: jsonSchemaOf(output) }
+          : {}),
         ...(model !== undefined ? { model } : {}),
         ...(maxIterations !== undefined ? { maxIterations } : {}),
+        promoted,
       },
-      [],
-      this,
+      promoted ? [scope.child("pipeline", agent.__promotedNode)] : [],
     );
   }
 

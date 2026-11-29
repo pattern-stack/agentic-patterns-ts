@@ -305,16 +305,22 @@ const triage = new Decision({
 ```
 
 Who chooses is a `DECISION_MODES` row: `in-session` (the session's own agent chooses with the transcript as history,
-and the choosing turn is appended to the session) or `advisor` (another agent reads the session's transcript as
+and the choosing turn is appended to the session; it needs a runner with `carriesMessageHistory: true`, which
+`AgentRunner` has and the Claude Code runners don't) or `advisor` (another agent reads the session's transcript as
 context and chooses; the session is untouched). A session is the small `DecisionSession` port, `{ agent, history(),
 append(turn) }`. ADR 0012 has the reasoning.
 
 ### `describe()`: walking a tree
 
-Every built-in node has `describe()`: `{ kind, name, node?, children, facts }`, with `kind` from `NODE_KINDS` and
-`facts` typed per kind. Use it to walk a tree from its root (a graph view, a static check, or a host that runs each
-node as its own durable step). `describeNode(node)` refuses a node without one, naming it. Your own `Node` may leave
-`describe()` out, which only stops the tree it sits in from being walked.
+Every built-in node has `describe()`. `describeTree(root)` returns `{ description, paths, nodeAt(path) }`:
+- **`description`** is plain JSON (`{ kind, name, path, runsAlone, children, facts }`), safe to store. `kind` comes
+  from `NODE_KINDS`, `facts` are typed per kind, and output schemas appear as JSON Schema.
+- **`nodeAt(path)`** returns the live node to run.
+
+Stages of `sequentialAgent` / `parallelAgent` carry their stage facts (slot, input, reads, writes, retry, stop,
+onEmit). An `asAgent` pipeline is described through, as the child `pipeline`. Use it for a graph view, a static
+check, or a host that runs each node as its own durable step. A node without `describe()` is refused by name and
+path; your own `Node` can describe itself as kind `custom` (`scope.self(this, "custom", name, { type, data })`).
 
 ### Choosing the shape
 
