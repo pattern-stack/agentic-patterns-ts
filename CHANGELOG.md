@@ -7,27 +7,40 @@ additive, with no breaking or behaviour changes.
 
 ### Features
 
-- **agent-runtime**: `describe()` on every workflow node (ADR 0012) returns the node as plain data: `{ kind, name,
-  node?, children, facts }`, frozen.
-  - `kind` is one of `NODE_KINDS`, and `facts` is typed per kind by `NodeFactsByKind`.
-  - Children are keyed as their parent knows them: node name, branch, choice, team tool name, or `body`.
-  - `node` points back at the described node; code such as prompts and predicates is never copied.
-  - Implemented on `FunctionStep`, `AgentStep`, `Sequential` (the built node), `Parallel`, `FanOut`, `Loop`,
-    `AccumulatingLoop`, `Retry`, `Accumulate`, `CoordinatorStep`, and the nodes `sequentialAgent` and
-    `parallelAgent` return. A stage of those two that seats an agent is described without `node`, because it runs
-    only inside its composite.
-  - `describe` is optional on the `Node` interface, so a user's own node keeps compiling. `describeNode(node)`
-    refuses a node without one, naming it (`NodeNotDescribableError`).
+- **agent-runtime**: `describe()` on every workflow node (ADR 0012).
+  - `describeTree(root)` returns `{ description, paths, nodeAt(path) }`.
+  - The description is plain JSON: `{ kind, name, path, runsAlone, children, facts }`, frozen. It round-trips
+    through `JSON.stringify` unchanged; output schemas appear as JSON Schema, and no live node, runner or Zod object
+    is in it. Live nodes are reached by path.
+  - `kind` is one of `NODE_KINDS`, with `custom` for a user's own node. `facts` is typed per kind by
+    `NodeFactsByKind`, whose keys are checked equal to the kinds.
+  - Child keys are unique among siblings: a repeat gets `#<position>`, and a `/` is escaped.
+  - Implemented on:
+    - `FunctionStep`, `AgentStep`, `ConfigStep` (`buildWorkflowFromConfig`), `Sequential` (the built node),
+      `Parallel`, `FanOut`, `Loop`, `AccumulatingLoop`, `Retry` and `Accumulate`;
+    - `CoordinatorStep` and `withRunner`;
+    - the nodes `sequentialAgent` and `parallelAgent` return.
+  - Their stages carry stage facts: slot, input, reads, writes, output check, retry, stop and onEmit. A retried
+    stage is a `retry` child around its leaf, and an agent stage is `runsAlone: false`.
+  - An `asAgent` pipeline is described through, as the child `pipeline`.
+  - `describe` is optional on the `Node` interface, so a user's own node keeps compiling. `describeTree` /
+    `describeNode` refuse a node without one, by name and path (`NodeNotDescribableError`).
   - `NodeToolbox` gains `members`, the node behind each tool.
 - **agent-runtime**: a `Decision` node routes between declared branches (ADR 0012).
-  - The branch keys are the choices. The chooser answers one through `runStructured` against a `z.enum` of the keys,
-    so an undeclared answer fails the node. Exactly that branch runs, and the output is `{ choice, reason, output }`.
-  - Who chooses is a `DECISION_MODES` row: `in-session` (the session's agent chooses with the transcript as history,
-    and the turn is appended to the session) or `advisor` (another agent reads the transcript as context, and the
-    session is untouched).
-  - A session is the `DecisionSession` port, `{ agent, history(), append(turn) }`.
+  - The branch keys are the choices, quoted in the prompt. The chooser answers through `runStructured`, and Decision
+    checks the answer against a `z.enum` of the keys itself, so an undeclared answer fails before anything is
+    appended. Exactly that branch runs, and the output is `{ choice, reason, output }`.
+  - Who chooses is a `DECISION_MODES` row:
+    - `in-session`: the session's agent chooses with the transcript as history, and the turn is appended to the
+      session;
+    - `advisor`: another agent reads the transcript as context, and the session is untouched.
+  - A session is the `DecisionSession` port, `{ agent, history(), append(turn) }`. It fires the pattern hooks as
+    `Loop` and `Retry` do.
   - `CoordinatorStep` stays, for open-ended delegation. A coordinator that only picks one of N should become a
     `Decision`.
+- **agent-runtime**: `RunnerProtocol.carriesMessageHistory`, an optional capability. It is `true` on `AgentRunner`
+  and `false` on `CodingAgentRunner`, which keeps its own session and drops `options.messageHistory`. An in-session
+  `Decision` requires it and otherwise refuses with a reason, instead of choosing without the transcript.
 
 ## 0.40.1 · core 0.18.1 (2026-11-27)
 
