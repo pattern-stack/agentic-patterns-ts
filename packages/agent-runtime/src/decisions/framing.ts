@@ -1,12 +1,11 @@
 /**
- * Framing a decision with agentic-patterns' own atoms: a Persona, a
- * Background, an Awareness (rendered with the session scope, as an agent's
- * is), Judgments and a Mission. Nothing new is invented: Background and
- * Awareness render through core's `ContextSection`, judgments through
- * `Judgment.toPrompt()`, the mission through `MissionSection`, the persona
- * through `IdentitySection`. There is deliberately no Role or shared frame
- * here: a decision agent is built inline from the atoms (ADR 0012, open
- * question on sharing).
+ * Framing a decision with agentic-patterns' own atoms (a Persona, a
+ * Background, an Awareness, Judgments, a Mission) and core's own renderer.
+ * Nothing new is invented: the sections are core's (`IdentitySection`,
+ * `BoundariesSection`, `ContextSection`, `MissionSection`,
+ * `MethodologySection`), put in order by core's `PromptRenderer`, exactly as an
+ * agent's prompt is. There is deliberately no Role or shared frame here: a
+ * decision agent is built inline from the atoms (ADR 0012, open question).
  *
  * Facts are not framing: they are what is true right now, typed by the
  * agent's facts schema, and kept apart from `Background.currentState` (which
@@ -16,12 +15,16 @@
 import {
   type Awareness,
   type Background,
+  BoundariesSection,
+  CapabilitiesSection,
   ContextSection,
   IdentitySection,
   type Judgment,
+  MethodologySection,
   type Mission,
   MissionSection,
   type Persona,
+  PromptRenderer,
 } from "@pattern-stack/agentic-core";
 import type { DecisionContext } from "./types.js";
 
@@ -41,6 +44,38 @@ export interface DecisionFraming {
   /** What the decisions are for. */
   readonly mission?: Mission;
 }
+
+/** No persona: core's IdentitySection renders a bare heading when it has nothing, so this renders nothing. */
+class NoIdentitySection extends IdentitySection {
+  override render(): string {
+    return "";
+  }
+}
+
+/** Core's renderer over the framing, with or without the persona. No capabilities: a decision agent has no tools. */
+function renderer(framing: DecisionFraming, withPersona: boolean): PromptRenderer {
+  const judgments = [...(framing.judgments ?? [])];
+  return new PromptRenderer(
+    withPersona && framing.persona !== undefined
+      ? new IdentitySection(framing.persona)
+      : new NoIdentitySection(),
+    new BoundariesSection(judgments),
+    new CapabilitiesSection([]),
+    new ContextSection(framing.background, framing.awareness),
+    new MissionSection(framing.mission),
+    new MethodologySection(judgments),
+  );
+}
+
+/** The rules a decision is made by, as core renders them: the boundaries, the mission and the methodology, in core's order. */
+function rulesText(r: PromptRenderer): string {
+  return [r.boundaries.render(), r.mission.render(), r.methodology.render()]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+const renderCtxOf = (scope?: Readonly<Record<string, unknown>>) =>
+  scope !== undefined ? { scope } : undefined;
 
 /**
  * The framing as a {@link DecisionContext} for a decision model: structured
@@ -62,38 +97,30 @@ export function decisionContext(
   ) {
     return undefined;
   }
-  const renderCtx = scope !== undefined ? { scope } : undefined;
+  const r = renderer(framing, false);
+  const renderCtx = renderCtxOf(scope);
   const awarenessText = awareness?.toPrompt(renderCtx);
-  const missionText = new MissionSection(mission).render();
   return Object.freeze({
     ...(background !== undefined ? { background: background.toJSON() } : {}),
     ...(awarenessText ? { awareness: awarenessText } : {}),
     ...(judgments.length > 0 ? { judgments: judgments.map((j) => j.toJSON()) } : {}),
     ...(mission !== undefined ? { mission: mission.toJSON() } : {}),
-    sections: Object.freeze({
-      context: new ContextSection(background, awareness).render(renderCtx),
-      judgments: [judgments.map((j) => j.toPrompt()).join("\n\n"), missionText]
-        .filter(Boolean)
-        .join("\n\n"),
-    }),
+    sections: Object.freeze({ context: r.context.render(renderCtx), judgments: rulesText(r) }),
   });
 }
 
-/**
- * The system prompt an LLM decision agent runs with: core's Identity (the
- * persona), Context, the judgments and the Mission, in an agent's order.
- */
+/** The system prompt an LLM decision agent runs with: core's renderer over the whole framing, persona included. */
 export function decisionSystemPrompt(
   framing: DecisionFraming,
   scope?: Readonly<Record<string, unknown>>,
 ): string {
-  const renderCtx = scope !== undefined ? { scope } : undefined;
-  return [
-    framing.persona !== undefined ? new IdentitySection(framing.persona).render() : "",
-    new ContextSection(framing.background, framing.awareness).render(renderCtx),
-    (framing.judgments ?? []).map((j) => j.toPrompt()).join("\n\n"),
-    new MissionSection(framing.mission).render(),
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  return renderer(framing, true).renderInitial(renderCtxOf(scope));
+}
+
+/** The system prompt a decision model's ask is traced with: the same, without the persona. */
+export function decisionModelPrompt(
+  framing: DecisionFraming,
+  scope?: Readonly<Record<string, unknown>>,
+): string {
+  return renderer(framing, false).renderInitial(renderCtxOf(scope));
 }

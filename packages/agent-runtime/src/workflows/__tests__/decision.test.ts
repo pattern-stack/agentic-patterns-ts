@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { DecisionAgent, DecisionAgentBuilder } from "../../decisions/agent.js";
 import { choiceConfidence } from "../../decisions/confidence.js";
+import { decisionModel } from "../../decisions/providers.js";
 import {
   type DecisionModel,
   type DecisionQuestions,
@@ -326,7 +327,89 @@ describe("Decision, with an LLM decision agent", () => {
 
 // --- code ----------------------------------------------------------------------
 
+describe("Decision, through a real provider row", () => {
+  it("routes on a TypeSafe answer read by DECISION_PROVIDERS (stubbed fetch)", async () => {
+    const sent: unknown[] = [];
+    const fetch = (async (_url: string | URL, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return new Response(
+        JSON.stringify({
+          model: "jev-1.14.0",
+          answers: {
+            decision: {
+              type: "choice",
+              choice: "scene",
+              confidence: 0.99,
+              probabilities: { ask: 0.03, scene: 0.85, dim: 0.12 },
+            },
+          },
+          usage: { input_tokens: 40 },
+        }),
+        { status: 200 },
+      );
+    }) as typeof globalThis.fetch;
+    const agent = new DecisionAgentBuilder("lights")
+      .withModel(decisionModel({ provider: "typesafe", apiKey: "k", fetch }))
+      .build();
+    const res = await decision({
+      decider: agent,
+      instructions: "lights?",
+      minConfidence: 0.5,
+      below: "ask",
+    }).run({ q: "x" }, { runner: noRunner });
+    expect(res.output).toMatchObject({ choice: "scene", branch: "scene", route: "chosen" });
+    // Ours, not the provider's 0.99: (0.85 − 1/3) / (1 − 1/3).
+    expect(res.output.confidence).toBeCloseTo((0.85 - 1 / 3) / (2 / 3), 10);
+    expect(Object.keys(res.output.probabilities ?? {})).toEqual(["dim", "scene", "ask"]);
+    expect(
+      (sent[0] as { questions: Record<string, { criteria: unknown }> }).questions.decision
+        ?.criteria,
+    ).toEqual({
+      dim: "Dim the living room",
+      scene: "Run the movie scene",
+      ask: "Unclear; ask first",
+    });
+  });
+});
+
 describe("Decision, with a code decider", () => {
+  for (const [what, result] of [
+    ["undefined", undefined],
+    ["a NaN confidence", { choice: "dim", confidence: Number.NaN }],
+    ["a confidence of 1.7", { choice: "dim", confidence: 1.7 }],
+    ["a non-string choice", { choice: 3 }],
+    ["bad probabilities", { choice: "dim", probabilities: { dim: 2 } }],
+  ] as const) {
+    it(`${what} is an unusable answer: default runs, or the node fails without one`, async () => {
+      const fn = () => result as never;
+      const withDefault = await decision({
+        decider: { fn },
+        instructions: "x",
+        default: "ask",
+      }).run({ q: "x" }, { runner: noRunner });
+      expect(withDefault.output).toMatchObject({ branch: "ask", route: "default", choice: null });
+      const without = await decision({ decider: { fn }, instructions: "x" }).run(
+        { q: "x" },
+        { runner: noRunner },
+      );
+      expect(without.succeeded).toBe(false);
+    });
+  }
+
+  it("a thrown error fails the node, even with a default (a host may retry it)", async () => {
+    const res = await decision({
+      decider: {
+        fn: () => {
+          throw new Error("code broke");
+        },
+      },
+      instructions: "x",
+      default: "ask",
+    }).run({ q: "x" }, { runner: noRunner });
+    expect(res.succeeded).toBe(false);
+    expect(res.error?.message).toBe("code broke");
+  });
+
   it("decides from the input and facts; a confidence it gives meets the threshold", async () => {
     const res = await decision({
       decider: {
@@ -411,20 +494,30 @@ describe("Decision, construction", () => {
 });
 
 describe("Decision, describe()", () => {
-  it("records the decider's kind and name, the threshold, below, default and the facts schema; never facts' values", () => {
+  it("records the decider's kind and name, the threshold, below, default and the facts schema; never facts' values", async () => {
     const agent = new DecisionAgentBuilder("lights")
-      .withModel(fakeModel({}))
+      .withModel(fakeModel({ dim: 1 }))
       .withFacts(z.object({ tv: z.string() }))
       .build();
-    const d = decision({
+    let factsCalls = 0;
+    const node = decision({
       name: "lights",
       decider: agent,
       instructions: "Film night: lights?",
-      facts: () => ({ tv: "secret-value" }),
+      facts: () => {
+        factsCalls++;
+        return { tv: "secret-value" };
+      },
       minConfidence: 0.6,
       below: "ask",
       default: "ask",
-    }).describe();
+    });
+    // Run first, so the facts exist, then describe: the value must not reach the description,
+    // and describe() must never compute facts itself.
+    await node.run({ q: "x" }, { runner: noRunner });
+    const before = factsCalls;
+    const d = node.describe();
+    expect(factsCalls).toBe(before);
     expect(d.facts).toMatchObject({
       choices: ["dim", "scene", "ask"],
       descriptions: {

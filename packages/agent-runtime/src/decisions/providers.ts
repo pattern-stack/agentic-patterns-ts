@@ -7,10 +7,14 @@
  * (the provider's own confidence is dropped).
  *
  * A new provider is a new row that passes the contract suite
- * (`__tests__/decision-providers.contract.test.ts`) on its recorded fixtures.
+ * (`__tests__/provider-contract.ts`, run by `decision-providers.test.ts`) on its
+ * recorded fixture.
  */
 
 import { argmax, choiceConfidence, scoreConfidence, yesNoConfidence } from "./confidence.js";
+
+/** How far a distribution's sum may stray from 1 and still be read (provider rounding). */
+export const PROBABILITY_SUM_TOLERANCE = 0.02;
 import {
   type BoxAnswer,
   type ChoiceAnswer,
@@ -48,6 +52,10 @@ export interface DecisionHttpRequest {
   readonly body: unknown;
 }
 
+/** The context modes, once: `long` is a provider's long-context mode, where it has one. */
+export const CONTEXT_MODES = ["standard", "long"] as const;
+export type ContextMode = (typeof CONTEXT_MODES)[number];
+
 /** One set of input limits, in tokens. */
 export interface DecisionLimits {
   /** The whole request: input and questions. */
@@ -80,8 +88,8 @@ export interface DecisionProviderRow {
     readonly baseUrl: string;
     readonly input: DecisionInput;
     readonly questions: DecisionQuestions;
-    /** Ask for the provider's long-context mode (only a row with `limits.long` offers one). */
-    readonly longContext: boolean;
+    /** Which of the row's limits apply: `long` asks for the provider's long-context mode. */
+    readonly contextMode: ContextMode;
   }) => DecisionHttpRequest;
   /**
    * The provider's published input limits, in tokens, checked against an
@@ -138,6 +146,25 @@ function probability(provider: string, where: string, x: unknown): number {
   return x;
 }
 
+/** A declared option's or level's probability: a missing one is an unusable answer, never a silent 0. */
+function required(provider: string, key: string, given: Raw, option: string): unknown {
+  if (!(option in given)) {
+    throw new DecisionResponseError(provider, `${key}: no probability for '${option}'`);
+  }
+  return given[option];
+}
+
+/** A distribution must sum to 1, within {@link PROBABILITY_SUM_TOLERANCE}. */
+function checkSum(provider: string, key: string, ps: readonly number[]): void {
+  const sum = ps.reduce((a, b) => a + b, 0);
+  if (Math.abs(sum - 1) > PROBABILITY_SUM_TOLERANCE) {
+    throw new DecisionResponseError(
+      provider,
+      `${key}: probabilities sum to ${sum.toFixed(3)}, not 1`,
+    );
+  }
+}
+
 function readYesNo(provider: string, key: string, raw: Raw, field: string): YesNoAnswer {
   const p = probability(provider, `${key}.${field}`, raw[field]);
   return { kind: "yes_no", yes: p >= 0.5, p, confidence: yesNoConfidence(p) };
@@ -151,8 +178,11 @@ function readChoice(provider: string, key: string, raw: Raw, q: ChoiceQuestion):
   if (unknown.length > 0) {
     throw new DecisionResponseError(provider, `${key}: unknown options ${unknown.join(", ")}`);
   }
-  // The declared order, whatever order the provider sent them in.
-  const ps = options.map((o) => probability(provider, `${key}.${o}`, given[o] ?? 0));
+  // Every declared option, in the declared order, whatever order the provider sent them in.
+  const ps = options.map((o) =>
+    probability(provider, `${key}.${o}`, required(provider, key, given, o)),
+  );
+  checkSum(provider, key, ps);
   const probabilities = Object.freeze(Object.fromEntries(options.map((o, i) => [o, ps[i]!])));
   return {
     kind: "choice",
@@ -171,7 +201,10 @@ function readScore(provider: string, key: string, raw: Raw, q: ScoreQuestion): S
     throw new DecisionResponseError(provider, `${key}: unknown levels ${extra.join(", ")}`);
   }
   // Keyed "0".."n-1", in any order → an array by index.
-  const ps = q.levels.map((_, i) => probability(provider, `${key}.${i}`, given[String(i)] ?? 0));
+  const ps = q.levels.map((_, i) =>
+    probability(provider, `${key}.${i}`, required(provider, key, given, String(i))),
+  );
+  checkSum(provider, key, ps);
   const m = argmax(ps);
   return {
     kind: "score",
@@ -234,6 +267,17 @@ const READERS: {
 
 const yesOf = (q: YesNoQuestion) => q.yes ?? "Yes";
 const noOf = (q: YesNoQuestion) => q.no ?? "No";
+/** TypeSafe's image header: for a box question, or any image attachment (the API reads image assets only with it). */
+const needsImages = (questions: DecisionQuestions, input: DecisionInput) =>
+  hasBox(questions) || (input.attachments ?? []).some((a) => a.type === "image");
+
+/** TypeSafe's headers per context mode. */
+const TYPESAFE_CONTEXT_HEADERS: { readonly [M in ContextMode]: Readonly<Record<string, string>> } =
+  {
+    standard: {},
+    long: { "TypeSafe-Danger-Zone-Long-Context": "true" },
+  };
+
 const hasBox = (questions: DecisionQuestions) =>
   Object.values(questions).some((q) => q.kind === "box");
 
@@ -318,6 +362,15 @@ const attachmentsOf = (input: DecisionInput) => input.attachments ?? [];
 /** The neutral instructions Gemini's row fills in, since that API requires them. */
 export const GEMINI_DEFAULT_INSTRUCTIONS = "Answer this question about the input.";
 
+/** The Gemini 400 error codes that are a refusal to answer (a safety block), not a bad request. */
+const GEMINI_REFUSAL_CODES: readonly string[] = [
+  "safety",
+  "prohibited_content",
+  "blocklist",
+  "image_safety",
+  "content_blocked",
+];
+
 /** Gemini's published question count per call: 1–1,000. */
 const GEMINI_MAX_QUESTIONS = 1000;
 
@@ -342,13 +395,13 @@ export const DECISION_PROVIDERS: { readonly [N in DecisionProviderName]: Decisio
         }
       }
     },
-    request: ({ apiKey, model, baseUrl, input, questions, longContext }) => ({
+    request: ({ apiKey, model, baseUrl, input, questions, contextMode }) => ({
       url: `${baseUrl}/v1/systemone`,
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${apiKey}`,
-        ...(hasBox(questions) ? { "TypeSafe-Danger-Zone-Images": "true" } : {}),
-        ...(longContext ? { "TypeSafe-Danger-Zone-Long-Context": "true" } : {}),
+        ...(needsImages(questions, input) ? { "TypeSafe-Danger-Zone-Images": "true" } : {}),
+        ...TYPESAFE_CONTEXT_HEADERS[contextMode],
       },
       body: {
         model,
@@ -438,9 +491,12 @@ export const DECISION_PROVIDERS: { readonly [N in DecisionProviderName]: Decisio
     limits: { standard: { requestTokens: 262_144 } },
     retryStatuses: [429],
     refusal: (status, body) => {
-      if (status !== 400) return null;
-      const text = typeof body === "string" ? body : JSON.stringify(body ?? "");
-      return /safety|blocked/i.test(text) ? `safety block: ${text.slice(0, 200)}` : null;
+      if (status !== 400 || !isObject(body) || !isObject(body.error)) return null;
+      const code = body.error.code;
+      if (typeof code !== "string" || !GEMINI_REFUSAL_CODES.includes(code.toLowerCase()))
+        return null;
+      const message = typeof body.error.message === "string" ? body.error.message : "";
+      return `${code}${message ? `: ${message.slice(0, 200)}` : ""}`;
     },
     read: (json, questions, requestedModel) => {
       if (!isObject(json)) throw new DecisionResponseError("gemini", "not a JSON object");
@@ -482,10 +538,11 @@ export interface DecisionModelOptions {
   /** This model's whole-request limit in tokens; default the row's published `requestTokens`. */
   readonly contextLimitTokens?: number;
   /**
-   * Use the provider's long-context mode (TypeSafe: the `TypeSafe-Danger-Zone-Long-Context`
-   * header, raising both limits to 262k). Refused for a provider without one.
+   * Which limits apply (default `standard`). `long` is the provider's long-context mode
+   * (TypeSafe: the `TypeSafe-Danger-Zone-Long-Context` header, raising both limits to 262k);
+   * refused for a provider without one.
    */
-  readonly longContext?: boolean;
+  readonly contextMode?: ContextMode;
   /** The fetch to use; default the global one. */
   readonly fetch?: typeof globalThis.fetch;
   /** Retries of the row's retry statuses: attempts in all (default 4), and the first backoff (default 500 ms, doubling). */
@@ -496,13 +553,19 @@ export interface DecisionModelOptions {
   };
 }
 
-/** About 4 characters a token, over the body's JSON with attachment data left out. */
+/** About 4 characters a token, over a body's JSON. */
 function estimateTokens(body: unknown): number {
-  const text = JSON.stringify(body, (key, value) =>
-    key === "data" && typeof value === "string" ? "" : value,
-  );
-  return Math.ceil(text.length / 4);
+  return Math.ceil(JSON.stringify(body).length / 4);
 }
+
+/** The input with each attachment's payload blanked: the estimate counts text, never image bytes (and only those). */
+const withoutAttachmentData = (input: DecisionInput): DecisionInput =>
+  input.attachments === undefined
+    ? input
+    : { ...input, attachments: input.attachments.map((a) => ({ ...a, data: "" })) };
+
+/** The longest Retry-After honoured; a longer one waits this long. */
+export const MAX_RETRY_AFTER_MS = 30_000;
 
 /** A decision model over one provider row. */
 export function decisionModel(options: DecisionModelOptions): DecisionModel {
@@ -513,10 +576,12 @@ export function decisionModel(options: DecisionModelOptions): DecisionModel {
   const attempts = options.retry?.attempts ?? 4;
   const baseDelayMs = options.retry?.baseDelayMs ?? 500;
   const sleep = options.retry?.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
-  const longContext = options.longContext ?? false;
-  const limits = longContext ? row.limits.long : row.limits.standard;
+  const contextMode = options.contextMode ?? "standard";
+  const limits = row.limits[contextMode];
   if (limits === undefined) {
-    throw new Error(`${row.name}: has no long-context mode, so longContext cannot be set`);
+    throw new Error(
+      `${row.name}: has no '${contextMode}' context mode — it has ${Object.keys(row.limits).join(", ")}`,
+    );
   }
   const requestLimit = options.contextLimitTokens ?? limits.requestTokens;
 
@@ -534,14 +599,22 @@ export function decisionModel(options: DecisionModelOptions): DecisionModel {
         baseUrl,
         input: request.input as DecisionInput,
         questions: request.questions,
-        longContext,
+        contextMode,
       });
-      const estimate = estimateTokens(http.body);
+      const measured = row.request({
+        apiKey: "",
+        model,
+        baseUrl,
+        input: withoutAttachmentData(request.input as DecisionInput),
+        questions: request.questions,
+        contextMode,
+      });
+      const estimate = estimateTokens(measured.body);
       if (estimate > requestLimit) {
         throw new DecisionInputTooLargeError(row.name, estimate, requestLimit);
       }
       if (limits.perQuestionTokens !== undefined) {
-        const wire = (http.body as { questions?: Record<string, unknown> }).questions ?? {};
+        const wire = (measured.body as { questions?: Record<string, unknown> }).questions ?? {};
         for (const [key, q] of Object.entries(wire)) {
           const qEstimate = estimateTokens(q);
           if (qEstimate > limits.perQuestionTokens) {
@@ -572,7 +645,9 @@ export function decisionModel(options: DecisionModelOptions): DecisionModel {
         if (row.retryStatuses.includes(res.status) && attempt < attempts) {
           const after = Number(res.headers.get("retry-after"));
           await sleep(
-            Number.isFinite(after) && after > 0 ? after * 1000 : baseDelayMs * 2 ** (attempt - 1),
+            Number.isFinite(after) && after > 0
+              ? Math.min(after * 1000, MAX_RETRY_AFTER_MS)
+              : baseDelayMs * 2 ** (attempt - 1),
           );
           continue;
         }

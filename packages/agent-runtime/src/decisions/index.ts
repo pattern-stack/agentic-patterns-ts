@@ -1,25 +1,22 @@
-// Decision models: typed questions answered with probabilities (ADR 0012 §5).
+// Decision models: typed questions answered with probabilities (ADR 0012 §5, §6).
 export * from "./types.js";
-export { argmax, choiceConfidence, scoreConfidence, yesNoConfidence } from "./confidence.js";
+export { choiceConfidence, scoreConfidence, yesNoConfidence } from "./confidence.js";
 export {
+  CONTEXT_MODES,
   DECISION_PROVIDER_NAMES,
   DECISION_PROVIDERS,
-  GEMINI_DEFAULT_INSTRUCTIONS,
   decisionModel,
   decisionProvider,
-  type DecisionHttpRequest,
-  type DecisionLimits,
+  type ContextMode,
   type DecisionModelOptions,
   type DecisionProviderName,
-  type DecisionProviderRow,
-  type DecisionReading,
 } from "./providers.js";
 export {
   type DecisionFraming,
   decisionContext,
+  decisionModelPrompt,
   decisionSystemPrompt,
 } from "./framing.js";
-export { labelledText } from "./providers.js";
 export {
   ANSWER_SOURCES,
   DecisionAgent,
@@ -27,6 +24,7 @@ export {
   DecisionFactsError,
   isDecisionAgent,
   type AnswerSource,
+  type DecisionAgentParts,
   type DecisionAgentRequest,
   type DecisionAgentRunContext,
   type DecisionSession,
