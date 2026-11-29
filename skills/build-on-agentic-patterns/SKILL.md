@@ -312,7 +312,7 @@ const lights = new DecisionAgentBuilder("lights")
 - **With an LLM model id**, it answers through the runner's structured output, with no probabilities (`confidence:
   null`).
 - **In-session** is `DecisionAgent.fromAgent(sessionAgent, { session })`: the session's agent answers under its own
-  prompt and its turn joins the session. It needs a runner with `carriesMessageHistory: true`, which `AgentRunner`
+  prompt (never with its tools) and its turn joins the session. It needs a runner with `carriesMessageHistory: true`, which `AgentRunner`
   has and the Claude Code runners don't.
 - **An advisor** is a decision agent handed the session to read.
 

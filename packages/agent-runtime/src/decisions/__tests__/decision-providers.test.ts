@@ -13,6 +13,7 @@ import {
   DecisionQuestionError,
   type DecisionQuestions,
   DecisionRefusedError,
+  DecisionRequestError,
   DecisionResponseError,
 } from "../types.js";
 import {
@@ -228,7 +229,7 @@ describe("typesafe limits", () => {
     const big = {
       big: { kind: "yes_no", instructions: "x".repeat(140_000) },
     } as const satisfies DecisionQuestions;
-    await decisionModel({ provider: "typesafe", apiKey: "k", fetch, longContext: true }).ask({
+    await decisionModel({ provider: "typesafe", apiKey: "k", fetch, contextMode: "long" }).ask({
       input: { text: "x" },
       questions: big,
     });
@@ -239,8 +240,8 @@ describe("typesafe limits", () => {
 describe("gemini", () => {
   it("its limit is the published 262,144-token window, and it has no long-context mode", () => {
     expect(DECISION_PROVIDERS.gemini.limits).toEqual({ standard: { requestTokens: 262_144 } });
-    expect(() => decisionModel({ provider: "gemini", apiKey: "k", longContext: true })).toThrow(
-      /long-context/,
+    expect(() => decisionModel({ provider: "gemini", apiKey: "k", contextMode: "long" })).toThrow(
+      /no 'long' context mode/,
     );
   });
 
@@ -287,14 +288,35 @@ describe("gemini", () => {
     ).rejects.toThrow(/255/);
   });
 
-  it("turns a 400 safety block into a refusal", async () => {
-    const { fetch } = recordingFetch({ error: { message: "Blocked by safety settings" } }, 400);
+  it("turns a 400 with a safety error code into a refusal, by the code alone", async () => {
+    for (const code of [
+      "SAFETY",
+      "prohibited_content",
+      "blocklist",
+      "image_safety",
+      "content_blocked",
+    ]) {
+      const { fetch } = recordingFetch({ error: { code, message: "blocked" } }, 400);
+      await expect(
+        decisionModel({ provider: "gemini", apiKey: "k", fetch }).ask({
+          input: { text: "x" },
+          questions: YES,
+        }),
+      ).rejects.toThrow(DecisionRefusedError);
+    }
+  });
+
+  it("a 400 without a refusal code is a failed request, whatever its message says", async () => {
+    const { fetch } = recordingFetch(
+      { error: { code: "invalid_argument", message: "safety blocked words in text" } },
+      400,
+    );
     await expect(
       decisionModel({ provider: "gemini", apiKey: "k", fetch }).ask({
         input: { text: "x" },
         questions: YES,
       }),
-    ).rejects.toThrow(DecisionRefusedError);
+    ).rejects.toThrow(DecisionRequestError);
   });
 
   it("sends labelled text: the Context section with the facts in it, the judgments, then the request", () => {
@@ -309,6 +331,115 @@ describe("gemini", () => {
     expect(text.indexOf("### Facts (now)")).toBeLessThan(text.indexOf("## Judgment: sleep"));
     expect(text.indexOf("## Judgment: sleep")).toBeLessThan(text.indexOf("## Request"));
     expect(text).toContain('"tv": "on"');
+  });
+});
+
+describe("reading probabilities", () => {
+  const CHOICE = {
+    c: { kind: "choice", options: { a: "A", b: "B" } },
+  } as const satisfies DecisionQuestions;
+  const SCORE = {
+    s: { kind: "score", levels: ["low", "mid", "high"] },
+  } as const satisfies DecisionQuestions;
+  const ask = <Q extends DecisionQuestions>(questions: Q, answers: unknown) =>
+    decisionModel({
+      provider: "typesafe",
+      apiKey: "k",
+      fetch: recordingFetch({ model: "jev", answers, usage: { input_tokens: 1 } }).fetch,
+    }).ask({ input: { text: "x" }, questions });
+
+  it("refuses a missing option, never reading it as 0", async () => {
+    await expect(ask(CHOICE, { c: { type: "choice", probabilities: {} } })).rejects.toThrow(
+      /no probability for 'a'/,
+    );
+    await expect(ask(CHOICE, { c: { type: "choice", probabilities: { a: 1 } } })).rejects.toThrow(
+      /no probability for 'b'/,
+    );
+  });
+
+  it("refuses a missing level", async () => {
+    await expect(ask(SCORE, { s: { type: "score", probabilities: {} } })).rejects.toThrow(
+      DecisionResponseError,
+    );
+  });
+
+  it("refuses probabilities that do not sum to 1, within 0.02", async () => {
+    await expect(
+      ask(CHOICE, { c: { type: "choice", probabilities: { a: 0.9, b: 0.9 } } }),
+    ).rejects.toThrow(/sum to 1.800/);
+    const ok = await ask(CHOICE, { c: { type: "choice", probabilities: { a: 0.6, b: 0.41 } } });
+    expect(ok.answers.c.choice).toBe("a");
+  });
+
+  it("keeps the declared order when TypeSafe answers in another order", async () => {
+    const r = await ask(CHOICE, { c: { type: "choice", probabilities: { b: 0.3, a: 0.7 } } });
+    expect(Object.keys(r.answers.c.probabilities ?? {})).toEqual(["a", "b"]);
+  });
+});
+
+describe("the token estimate", () => {
+  it("counts a large facts.data, and refuses it", async () => {
+    const { fetch, sent } = recordingFetch(okBody);
+    const model = decisionModel({
+      provider: "gemini",
+      apiKey: "k",
+      fetch,
+      contextLimitTokens: 1_000,
+    });
+    await expect(
+      model.ask({ input: { text: "x", facts: { data: "y".repeat(10_000) } }, questions: YES }),
+    ).rejects.toThrow(DecisionInputTooLargeError);
+    expect(sent).toEqual([]);
+  });
+
+  it("does not count an attachment's payload", async () => {
+    const { fetch, sent } = recordingFetch({
+      answers: { yes: { type: "noul", noul: 0.5 } },
+      usage: {},
+    });
+    const model = decisionModel({
+      provider: "gemini",
+      apiKey: "k",
+      fetch,
+      contextLimitTokens: 1_000,
+    });
+    await model.ask({
+      input: {
+        text: "x",
+        attachments: [{ type: "image", mediaType: "image/png", data: "A".repeat(50_000) }],
+      },
+      questions: YES,
+    });
+    expect(sent).toHaveLength(1);
+  });
+});
+
+describe("retries", () => {
+  it("caps Retry-After at 30 s", async () => {
+    const sleeps: number[] = [];
+    let calls = 0;
+    const fetch = (async () =>
+      calls++ === 0
+        ? new Response("{}", { status: 429, headers: { "retry-after": "600" } })
+        : new Response(JSON.stringify(okBody), { status: 200 })) as typeof globalThis.fetch;
+    await decisionModel({
+      provider: "typesafe",
+      apiKey: "k",
+      fetch,
+      retry: { sleep: async (ms) => void sleeps.push(ms) },
+    }).ask({ input: { text: "x" }, questions: YES });
+    expect(sleeps).toEqual([30_000]);
+  });
+});
+
+describe("typesafe images header", () => {
+  it("is sent for an image attachment, not only for a box question", async () => {
+    const { fetch, sent } = recordingFetch(okBody);
+    await decisionModel({ provider: "typesafe", apiKey: "k", fetch }).ask({
+      input: { text: "x", attachments: [{ type: "image", mediaType: "image/png", data: "AAAA" }] },
+      questions: YES,
+    });
+    expect(sent[0]?.headers["TypeSafe-Danger-Zone-Images"]).toBe("true");
   });
 });
 

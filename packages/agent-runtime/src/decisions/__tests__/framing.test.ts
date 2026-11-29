@@ -1,8 +1,10 @@
 import {
   Awareness,
   Background,
+  BoundariesSection,
   ContextSection,
   Judgment,
+  MethodologySection,
   Persona,
 } from "@pattern-stack/agentic-core";
 import { describe, expect, it } from "vitest";
@@ -21,7 +23,12 @@ describe("decisionContext", () => {
     expect(ctx?.background).toEqual(background.toJSON());
     expect(ctx?.judgments).toEqual([judgment.toJSON()]);
     expect(ctx?.sections.context).toBe(new ContextSection(background, awareness).render());
-    expect(ctx?.sections.judgments).toBe(judgment.toPrompt());
+    // Core's own sections, in core's order (boundaries, then methodology): no rendering of our own.
+    expect(ctx?.sections.judgments).toBe(
+      [new BoundariesSection([judgment]).render(), new MethodologySection([judgment]).render()]
+        .filter(Boolean)
+        .join("\n\n"),
+    );
   });
 
   it("renders awareness with the session scope, as an agent's is", () => {

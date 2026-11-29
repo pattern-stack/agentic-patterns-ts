@@ -218,17 +218,56 @@ const DECIDERS: {
   fn: {
     facts: () => ({ deciderName: null, answers: null, model: null, factsSchema: null }),
     decide: async (decider: FnDecider<unknown, string>, asking: Asking) => {
-      const out = await decider.fn(asking.input, asking.facts);
+      // A thrown error is the code's own failure and fails the node (a host may retry it); a malformed
+      // result is an unusable answer, which the `default` branch takes.
+      const out: unknown = await decider.fn(asking.input, asking.facts);
       const shaped = typeof out === "string" ? { choice: out } : out;
+      if (typeof shaped !== "object" || shaped === null) {
+        throw new NoUsableAnswerError(
+          `${asking.label}: the code decider returned ${String(out)}, not a choice`,
+        );
+      }
+      const { choice, confidence, probabilities } = shaped as {
+        choice?: unknown;
+        confidence?: unknown;
+        probabilities?: unknown;
+      };
+      if (typeof choice !== "string") {
+        throw new NoUsableAnswerError(
+          `${asking.label}: the code decider's choice is ${JSON.stringify(choice)}, not a key`,
+        );
+      }
+      if (confidence !== undefined && confidence !== null && !isUnitInterval(confidence)) {
+        throw new NoUsableAnswerError(
+          `${asking.label}: the code decider's confidence ${String(confidence)} is not a number from 0 to 1`,
+        );
+      }
+      if (probabilities !== undefined) {
+        const values =
+          typeof probabilities === "object" && probabilities !== null
+            ? Object.values(probabilities)
+            : null;
+        if (values === null || !values.every(isUnitInterval)) {
+          throw new NoUsableAnswerError(
+            `${asking.label}: the code decider's probabilities are not numbers from 0 to 1`,
+          );
+        }
+      }
       return {
-        choice: shaped.choice,
-        confidence: shaped.confidence ?? null,
-        ...(shaped.probabilities !== undefined ? { probabilities: shaped.probabilities } : {}),
+        choice,
+        confidence: (confidence as number | null | undefined) ?? null,
+        ...(probabilities !== undefined
+          ? { probabilities: probabilities as Readonly<Record<string, number>> }
+          : {}),
         inputTokens: 0,
       };
     },
   },
 };
+
+/** A finite number from 0 to 1. */
+const isUnitInterval = (x: unknown): x is number =>
+  typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= 1;
 
 /** The decider's kind: a decision agent by its shape, else code. Refuses anything else, naming the kinds. */
 function deciderKindOf(decider: unknown, label: string): DeciderKind {

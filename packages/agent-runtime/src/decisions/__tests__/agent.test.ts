@@ -149,7 +149,7 @@ describe("DecisionAgent.ask, with a decision model", () => {
     const r = await agent.ask({ input: { text: "22:40, film on" }, questions: LIGHTS });
     expect(r.answers.action.choice).toBe("dim");
     expect(asked[0]?.input.context?.background).toEqual(background.toJSON());
-    expect(asked[0]?.input.context?.sections.judgments).toContain("Judgment: sleep");
+    expect(asked[0]?.input.context?.sections.judgments).toContain("dim before off");
     expect(JSON.stringify(asked[0]?.input)).not.toContain("house steward");
   });
 
@@ -204,7 +204,56 @@ describe("DecisionAgent.ask, with a decision model", () => {
   });
 });
 
+describe("DecisionAgent, construction", () => {
+  it("refuses a source without what it needs", () => {
+    expect(
+      () => new DecisionAgent({ name: "x", source: "decision-model", framing: {} } as never),
+    ).toThrow(/needs decisionModel/);
+    expect(
+      () =>
+        new DecisionAgent({
+          name: "x",
+          source: "in-session",
+          framing: {},
+          sessionAgent: {},
+        } as never),
+    ).toThrow(/needs boundSession/);
+  });
+});
+
 describe("DecisionAgent.ask, with an LLM", () => {
+  it("refuses attachments by name, rather than dropping them", async () => {
+    const agent = new DecisionAgentBuilder("lights").withModel("claude-sonnet").build();
+    await expect(
+      agent.ask(
+        {
+          input: {
+            text: "x",
+            attachments: [{ type: "image", mediaType: "image/png", data: "AA" }],
+          },
+          questions: LIGHTS,
+        },
+        { runner: structuredRunner({ action: "dim" }, []) },
+      ),
+    ).rejects.toThrow(/attachments/);
+  });
+
+  it("keeps a context passed in the input, as core rendered it", async () => {
+    const calls: Call[] = [];
+    const agent = new DecisionAgentBuilder("lights").withModel("claude-sonnet").build();
+    await agent.ask(
+      {
+        input: {
+          text: "x",
+          context: { sections: { context: "## Context\n\nA quiet house.", judgments: "" } },
+        },
+        questions: LIGHTS,
+      },
+      { runner: structuredRunner({ action: "dim" }, calls) },
+    );
+    expect(calls[0]?.message).toContain("A quiet house.");
+  });
+
   it("answers through the runner's structured output, typed, with no probabilities", async () => {
     const calls: Call[] = [];
     const agent = new DecisionAgentBuilder("lights")
@@ -273,9 +322,60 @@ describe("DecisionAgent.fromAgent (in-session)", () => {
       { runner: structuredRunner({ action: "dim" }, calls) },
     );
     expect(r.answers.action.choice).toBe("dim");
-    expect(calls[0]?.agent).toBe(sessionAgent);
+    expect(calls[0]?.agent.role.name).toBe("steward");
+    expect(calls[0]?.agent.renderInitialPrompt()).toBe("you are the steward");
     expect(calls[0]?.options?.messageHistory).toEqual(transcript);
     expect(appended).toHaveLength(1);
+  });
+
+  it("runs with no tools: the session agent's tool is never offered, so never called", async () => {
+    let called = 0;
+    const tool = { name: "lights_off", execute: async () => void called++ };
+    const armed: AgentLike = { ...sessionAgent, getTools: () => [tool] };
+    const offered: number[] = [];
+    // A runner that, like AgentRunner, would execute any tool the agent offers.
+    const runner: RunnerProtocol = {
+      carriesMessageHistory: true,
+      async run(): Promise<RunResult> {
+        throw new Error("unused");
+      },
+      async runStructured<T>(agent: AgentLike) {
+        const tools = agent.getTools() as { execute: () => Promise<void> }[];
+        offered.push(tools.length);
+        for (const t of tools) await t.execute();
+        return {
+          response: "",
+          inputTokens: 1,
+          outputTokens: 1,
+          toolCallsCount: 0,
+          iterations: 1,
+          finishReason: "stop",
+          object: { action: "dim" } as T,
+        } satisfies StructuredRunResult<T>;
+      },
+    };
+    const agent = DecisionAgent.fromAgent(armed, {
+      session: { history: () => transcript, append: () => {} },
+    });
+    await agent.ask({ input: { text: "x" }, questions: LIGHTS }, { runner });
+    expect(offered).toEqual([0]);
+    expect(called).toBe(0);
+  });
+
+  it("keeps the answers when the session fails to take the turn", async () => {
+    const agent = DecisionAgent.fromAgent(sessionAgent, {
+      session: {
+        history: () => transcript,
+        append: () => {
+          throw new Error("store down");
+        },
+      },
+    });
+    const r = await agent.ask(
+      { input: { text: "x" }, questions: LIGHTS },
+      { runner: structuredRunner({ action: "off" }, []) },
+    );
+    expect(r.answers.action.choice).toBe("off");
   });
 
   it("refuses a runner that drops message history; nothing is asked or appended", async () => {

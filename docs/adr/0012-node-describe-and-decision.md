@@ -118,6 +118,8 @@ new Decision({
     decision model answers with probabilities, so the confidence is ours and real. An LLM has none: its confidence
     is null.
   - **`fn`**: code, given the input and the facts. It returns a key, or `{ choice, confidence?, probabilities? }`.
+    A malformed result (none, a non-string choice, a confidence or probability that is not a finite number from 0
+    to 1) is an unusable answer, so `default` runs. A thrown error fails the node, so a durable host can retry it.
 - **Routes**, a `DECISION_ROUTES` row on the output:
   - `chosen`: the decider's answer ran;
   - `below`: the confidence was under `minConfidence`, so the declared `below` branch ran instead (a decider with
@@ -195,24 +197,31 @@ decision models). It is a port of its own, `DecisionModel` (`packages/agent-runt
   - **`typesafe`**: `POST /v1/systemone`, with a Bearer token.
     - A plain text input is sent as `state` as is. Facts or context make `state` structured JSON:
       `{ background, awareness, judgments, mission, facts, request }`.
-    - A box question needs `jev-1.14` and the images header.
+    - A box question needs `jev-1.14`. The images header is sent for a box question or any image attachment.
     - 429 and 529 are retried with backoff.
   - **`gemini`**: `POST /v1beta/decisions`, with `x-goog-api-key`.
     - Facts and context are sent as labelled text: core's Context section with the facts as a JSON block inside it,
       then the Judgment sections, then the request. Attachments become content blocks.
     - Instructions are required, so a neutral default is filled.
     - A box question is refused by name, and a choice takes 2–255 options.
-    - A 400 safety block becomes `DecisionRefusedError`.
+    - A 400 is a refusal (`DecisionRefusedError`) only when its `error.code` is `safety`, `prohibited_content`,
+      `blocklist`, `image_safety` or `content_blocked`. Any other 400 is a failed request, whatever its message
+      says.
   - **Shared readers** restore the declared option and level order (a provider may answer in any order), turn
     index-keyed score probabilities into an array, refuse an answer outside what was asked, and compute
-    confidence.
+    confidence. Every declared option or level must have a probability: a missing one is never read as 0. The
+    probabilities must sum to 1 within 0.02. Anything else is a `DecisionResponseError`, which a `Decision` routes
+    to `default`.
+  - **Retries:** a retried status waits the provider's `Retry-After`, capped at 30 s, or a doubling backoff.
   - **Limits, as each provider publishes them.** An input over a limit (estimated at 4 characters a token,
     attachments not counted) is refused with `DecisionInputTooLargeError`, naming the question when one question
-    is over, and never truncated. `contextLimitTokens` overrides the request limit per model.
-    - TypeSafe: 64k tokens a request and 32k a question. `longContext: true` sends
+    is over, and never truncated. Only attachment payloads are left out of the estimate: facts and context count in
+    full, whatever their keys. `contextLimitTokens` overrides the request limit per model. The limits are a table
+    per row, `limits[contextMode]` (`standard`, and `long` where the provider has one).
+    - TypeSafe: 64k tokens a request and 32k a question. `contextMode: "long"` sends
       `TypeSafe-Danger-Zone-Long-Context: true`, raising both to 262k.
     - Gemini: a 262,144-token window across the input and all questions, 1–1,000 questions a call, and no
-      long-context mode (`longContext` is refused).
+      long-context mode (`contextMode: "long"` is refused).
 - **One contract suite** (`decisions/__tests__/provider-contract.ts`) holds every row to the same checks on its
   recorded fixture:
   - the recorded request is built from the neutral questions;
@@ -223,8 +232,11 @@ decision models). It is a port of its own, `DecisionModel` (`packages/agent-runt
 
   A third provider adds a row and a fixture, and passes the suite. Live tests run only when `TYPESAFE_API_KEY` /
   `GEMINI_API_KEY` is set.
-- **Not yet recorded:** the wire shapes for attachments and box answers have no fixture yet. The live tests are
-  where they get checked.
+- **Unverified:** attachments and box answers have no recorded fixture and no live case yet. That covers the
+  request shapes for images on both rows, TypeSafe's box answer shape, and whether TypeSafe needs the images header
+  for image attachments without a box question (it is sent for both, to be safe). They are built to the published
+  descriptions and unit-tested against those shapes only. A recorded exchange or a live case with keys is what
+  will confirm them.
 
 ### 6. `DecisionAgent`: an agent with one verb, `ask`
 
@@ -244,7 +256,7 @@ const lights = new DecisionAgentBuilder("lights")
 ```
 
 - **Built inline from the existing atoms.** It takes no Role and no new shared "frame". The atoms render through
-  core's own sections (`framing.ts`).
+  core's own `PromptRenderer`, in an agent's section order, with no capabilities (`framing.ts`).
 - **Discovered by `ap` and named in traces like an agent.** It has the `AgentLike` shape (`role.name`, `getModel`,
   `getTools() → []`, `renderInitialPrompt`). A decision-model ask publishes an `agent.message.start` /
   `agent.message.complete` pair under its name on the run's bus. An LLM ask goes through the runner, which traces
@@ -257,6 +269,10 @@ const lights = new DecisionAgentBuilder("lights")
     refused;
   - `in-session`: `DecisionAgent.fromAgent(agent, { session })` answers as that agent, under its own prompt, with
     the transcript as history, and appends its turn after valid answers. It needs `carriesMessageHistory` (§3).
+    It runs **with no tools**, through a tools-less view of the agent, so a structured run can't call the session
+    agent's tools. If the session fails to take the turn, the answers stand, with a warning.
+  - An LLM decision agent (`llm` or `in-session`) takes text only. Attachments are refused by name, never dropped.
+    A context passed in the input is added to its message, as core rendered it.
 - **An advisor** is an ordinary decision agent handed a session to read: the transcript joins its input, and the
   session is left untouched.
 - **Facts** are checked against the agent's facts schema before anything is sent (`DecisionFactsError`). Sending

@@ -34,7 +34,12 @@ import { type ZodType, z } from "zod";
 import type { AgentEventBus } from "../events/agent-event-bus.js";
 import { createEvent } from "../events/types.js";
 import type { AgentLike, CanonicalMessage, RunOptions, RunnerProtocol } from "../runner/types.js";
-import { type DecisionFraming, decisionContext, decisionSystemPrompt } from "./framing.js";
+import {
+  type DecisionFraming,
+  decisionContext,
+  decisionModelPrompt,
+  decisionSystemPrompt,
+} from "./framing.js";
 import {
   type DecisionAnswer,
   type DecisionAnswers,
@@ -120,7 +125,7 @@ const ANSWERS: { readonly [S in AnswerSource]: SourceRow } = {
       const m = agent.decisionModel as DecisionModel;
       return `${m.provider}/${m.model}`;
     },
-    prompt: (agent, scope) => decisionSystemPrompt({ ...agent.framing, persona: undefined }, scope),
+    prompt: (agent, scope) => decisionModelPrompt(agent.framing, scope),
     ask: async ({ agent, request, run }) => {
       const model = agent.decisionModel as DecisionModel;
       const transcript = request.session ? renderTranscript(await request.session.history()) : null;
@@ -160,7 +165,8 @@ const ANSWERS: { readonly [S in AnswerSource]: SourceRow } = {
           `decision agent '${agent.role.name}': in-session needs a runner that carries message history (carriesMessageHistory: true) — this one would answer without the session's transcript. Use AgentRunner, or an advisor.`,
         );
       }
-      return askLlm(agent, agent.sessionAgent as AgentLike, request, run, {
+      // The session agent answers under its own prompt, but never with its tools: a decision only answers.
+      return askLlm(agent, withoutTools(agent.sessionAgent as AgentLike), request, run, {
         history: [...(await session.history())],
         onAnswered: (message, answers) =>
           session.append([
@@ -175,6 +181,16 @@ const ANSWERS: { readonly [S in AnswerSource]: SourceRow } = {
 // ---------------------------------------------------------------------------
 // LLM answering (structured output, no probabilities)
 // ---------------------------------------------------------------------------
+
+/** A view of an agent with its prompt and model but no tools, so a structured run cannot call any. */
+function withoutTools(agent: AgentLike): AgentLike {
+  return {
+    role: agent.role,
+    getModel: () => agent.getModel(),
+    getTools: () => [],
+    renderInitialPrompt: (ctx) => agent.renderInitialPrompt(ctx),
+  };
+}
 
 /** Each question kind's structured-output schema and how its value reads back. */
 const LLM_ANSWERING: {
@@ -243,6 +259,13 @@ async function askLlm<Q extends DecisionQuestions>(
       `decision agent '${agent.role.name}': an LLM answers through a runner's runStructured; none was given`,
     );
   }
+  if ((request.input.attachments ?? []).length > 0) {
+    throw new DecisionQuestionError(
+      agent.role.name,
+      "(attachments)",
+      "an LLM decision agent takes text only; attachments need a decision model that reads them",
+    );
+  }
   const shape: Record<string, ZodType<unknown>> = {};
   const lines: string[] = [];
   for (const [key, q] of Object.entries(request.questions)) {
@@ -263,8 +286,12 @@ async function askLlm<Q extends DecisionQuestions>(
     request.input.facts !== undefined
       ? `Facts (now):\n\`\`\`json\n${JSON.stringify(request.input.facts, null, 2)}\n\`\`\``
       : "";
+  // A context passed in the input (beyond the agent's own framing, which is its system prompt) is kept, as core rendered it.
+  const context = request.input.context;
   const message = [
     extra.transcript ? `The conversation so far:\n\n${extra.transcript}\n\n---` : "",
+    context?.sections.context ?? "",
+    context?.sections.judgments ?? "",
     request.input.text ?? "",
     facts,
     `Answer each question:\n${lines.join("\n")}`,
@@ -291,7 +318,14 @@ async function askLlm<Q extends DecisionQuestions>(
       (checked.data as Record<string, unknown>)[key],
     );
   }
-  await extra.onAnswered?.(message, checked.data as Record<string, unknown>);
+  try {
+    await extra.onAnswered?.(message, checked.data as Record<string, unknown>);
+  } catch (error) {
+    // The answers stand: a session that fails to record the turn does not undo the decision.
+    console.warn(
+      `decision agent '${agent.role.name}': the session did not take the turn (${error instanceof Error ? error.message : String(error)}); the answers stand`,
+    );
+  }
   return {
     answers: answers as DecisionAnswers<Q>,
     model: speaker.getModel() ?? "unknown",
@@ -351,17 +385,29 @@ function renderTranscript(history: readonly CanonicalMessage[]): string {
 // DecisionAgent
 // ---------------------------------------------------------------------------
 
-/** What a decision agent is built from. */
-interface DecisionAgentParts {
-  readonly name: string;
-  readonly source: AnswerSource;
-  readonly framing: DecisionFraming;
-  readonly decisionModel?: DecisionModel;
-  readonly llmModel?: string;
-  readonly factsSchema?: ZodType<unknown>;
-  readonly sessionAgent?: AgentLike;
-  readonly boundSession?: DecisionSession;
+/** What each answer source needs. */
+interface PartsBySource {
+  "decision-model": { readonly decisionModel: DecisionModel };
+  llm: { readonly llmModel: string };
+  "in-session": { readonly sessionAgent: AgentLike; readonly boundSession: DecisionSession };
 }
+
+/** What a decision agent is built from: a source and exactly what that source needs. */
+export type DecisionAgentParts = {
+  [S in AnswerSource]: {
+    readonly name: string;
+    readonly source: S;
+    readonly framing: DecisionFraming;
+    readonly factsSchema?: ZodType<unknown>;
+  } & PartsBySource[S];
+}[AnswerSource];
+
+/** The field each source requires, checked at construction for a JS caller. */
+const REQUIRED_PARTS: { readonly [S in AnswerSource]: readonly string[] } = {
+  "decision-model": ["decisionModel"],
+  llm: ["llmModel"],
+  "in-session": ["sessionAgent", "boundSession"],
+};
 
 export class DecisionAgent implements AgentLike {
   /** Its name, as traces and `ap` show it. */
@@ -383,15 +429,22 @@ export class DecisionAgent implements AgentLike {
 
   /** Use {@link DecisionAgentBuilder} or {@link DecisionAgent.fromAgent}. */
   constructor(parts: DecisionAgentParts) {
+    sourceRow(parts.source);
+    const all = parts as Partial<Record<string, unknown>>;
+    const missing = REQUIRED_PARTS[parts.source].filter((field) => all[field] === undefined);
+    if (missing.length > 0) {
+      throw new Error(
+        `decision agent '${parts.name}': a ${parts.source} agent needs ${missing.join(" and ")}`,
+      );
+    }
     this.role = Object.freeze({ name: parts.name });
     this.source = parts.source;
     this.framing = Object.freeze({ ...parts.framing });
-    if (parts.decisionModel !== undefined) this.decisionModel = parts.decisionModel;
-    if (parts.llmModel !== undefined) this.llmModel = parts.llmModel;
+    if (all.decisionModel !== undefined) this.decisionModel = all.decisionModel as DecisionModel;
+    if (all.llmModel !== undefined) this.llmModel = all.llmModel as string;
     if (parts.factsSchema !== undefined) this.factsSchema = parts.factsSchema;
-    if (parts.sessionAgent !== undefined) this.sessionAgent = parts.sessionAgent;
-    if (parts.boundSession !== undefined) this.boundSession = parts.boundSession;
-    sourceRow(this.source);
+    if (all.sessionAgent !== undefined) this.sessionAgent = all.sessionAgent as AgentLike;
+    if (all.boundSession !== undefined) this.boundSession = all.boundSession as DecisionSession;
   }
 
   /**
