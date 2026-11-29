@@ -167,6 +167,32 @@ for (const pkg of LIB_PKGS) {
   ok(`${pkg.name} ships .d.ts; no CJS artifacts`);
 }
 
+// ── 4b. Subpath entries: shipped, typed and mapped. Not imported: their optional
+// peers (drizzle-orm for runtime's `./postgres`) are not installed here, which is
+// the point — a consumer that never imports the subpath never needs them.
+console.log(bold("\nconsumer contract — subpath entries"));
+{
+  const SUBPATHS = [
+    { name: "@pattern-stack/agentic-runtime", subpath: "./postgres", file: "postgres/index" },
+    {
+      name: "@pattern-stack/agentic-runtime",
+      subpath: "./postgres/schema",
+      file: "postgres/schema",
+    },
+  ] as const;
+  for (const entry of SUBPATHS) {
+    const root = join(consumer, "node_modules", entry.name);
+    const exportsMap = JSON.parse(readFileSync(join(root, "package.json"), "utf-8")).exports ?? {};
+    if (!exportsMap[entry.subpath]) fail(`${entry.name}: exports map has no ${entry.subpath}`);
+    for (const ext of [".js", ".d.ts"]) {
+      if (!existsSync(join(root, "dist", `${entry.file}${ext}`))) {
+        fail(`${entry.name}${entry.subpath.slice(1)}: missing dist/${entry.file}${ext}`);
+      }
+    }
+    ok(`${entry.name}${entry.subpath.slice(1)} ships .js + .d.ts and is in the exports map`);
+  }
+}
+
 // ── 5. CLI contract: bin installed + parses ──────────────────────────────────
 console.log(bold("\nconsumer contract — cli bin"));
 {

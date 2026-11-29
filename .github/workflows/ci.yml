@@ -46,8 +46,11 @@ jobs:
       - name: Lint
         run: bun run lint
 
+      # REQUIRE_POSTGRES: the Postgres store's tests start a postgres:16 container
+      # (testcontainers, Docker is on the runner). Locally they skip without
+      # Docker; here a Docker hiccup must fail the run, never skip 50 tests.
       - name: Test
-        run: SKIP_SDK_TESTS=true bun run test
+        run: SKIP_SDK_TESTS=true REQUIRE_POSTGRES=1 bun run test
 
       # Was in the root `check` script but never in CI — the #265 schema linter
       # was effectively unenforced on PRs. Keeps local `bun run check` and the

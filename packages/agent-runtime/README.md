@@ -421,9 +421,11 @@ console.log(exchange.assistant);
 
 `ConversationStore` provides full CRUD for conversations, messages, and message parts:
 - `createConversation()`, `getConversation()`, `updateConversation()`
-- `addMessage()`, `getMessages()`, `getMessageParts()`
+- `addMessage()`, `appendTurn()`, `getMessages()`, `getMessageParts()`
 
-`InMemoryConversationStore` is the built-in in-memory implementation. Implement `ConversationStore` for database-backed persistence.
+Three implementations ship: `InMemoryConversationStore`, `SQLiteConversationStore` (behind the optional `better-sqlite3` peer), and `PostgresConversationStore` on the `@pattern-stack/agentic-runtime/postgres` subpath (behind the optional `drizzle-orm` peer; the main entry never loads it). The Postgres store owns its tables: re-export `@pattern-stack/agentic-runtime/postgres/schema` from your app's schema barrel so your migrations create them, then construct `new PostgresConversationStore(db, { tenant })`. A single-tenant app passes `SYSTEM_TENANT`. See [ADR 0013](../../docs/adr/0013-postgres-conversation-store.md).
+
+`appendTurn(id, messages, { key })` appends a turn whole or not at all, and a key names one turn: the same turn again returns the stored messages, and a different one under the same key is refused with `AppendConflictError`. `addMessage(…, { key })` is a one-message turn. `conversationSessions(store)` adapts any store to a durable job's session port. Every implementation, yours included, can be checked with `conversationStoreContract(makeStore)`.
 
 ### Exporters (`src/exporters/`)
 

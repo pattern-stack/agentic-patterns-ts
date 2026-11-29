@@ -1,7 +1,14 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["src/index.ts"],
+  // `postgres/*` are their own entries (the `./postgres` and `./postgres/schema`
+  // subpaths): the only code that imports drizzle-orm, so the main entry never
+  // loads it (`src/postgres/__tests__/fences.test.ts`).
+  entry: {
+    index: "src/index.ts",
+    "postgres/index": "src/postgres/index.ts",
+    "postgres/schema": "src/postgres/schema.ts",
+  },
   format: ["esm"],
   dts: {
     compilerOptions: {
@@ -16,5 +23,6 @@ export default defineConfig({
   // `vitest` is an optional peer loaded dynamically by memory/conformance.ts
   // only when a test file runs the conformance kit — peers are auto-external
   // in tsup, but the explicit entry documents intent.
-  external: ["bun:sqlite", "vitest"],
+  // `drizzle-orm` is an optional peer (auto-external); listed for intent.
+  external: ["bun:sqlite", "vitest", "drizzle-orm"],
 });

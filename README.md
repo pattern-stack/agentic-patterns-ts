@@ -405,7 +405,7 @@ Capability = Toolbox + Manual + Playbook
 | 8 | runtime | `src/transport/` | InProcessTransport, MessagingToolbox |
 | 9 | runtime | `src/runtime/` | AgentNode, AgencyRuntime |
 | 10 | runtime | `src/workflows/` | sequentialAgent, parallelAgent, Sequential, Parallel, FanOut, Loop, Retry, TaskLoop, EvaluatorLoop, ConversationLoop |
-| 11 | runtime | `src/conversation/` | Conversation, ConversationStore, InMemoryConversationStore |
+| 11 | runtime | `src/conversation/`, `src/postgres/` | Conversation, ConversationStore, InMemoryConversationStore; `PostgresConversationStore` on the `./postgres` subpath |
 | 12 | runtime | `src/exporters/` | Console, Langfuse, OpenTelemetry |
 | 13 | runtime | `src/presets/` | Pre-built roles, judgments, responsibilities |
 

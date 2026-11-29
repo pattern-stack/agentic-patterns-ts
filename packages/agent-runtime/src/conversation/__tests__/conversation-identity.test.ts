@@ -139,6 +139,8 @@ describe("Conversation persists under its own id", () => {
         inner.updateConversation(id, u),
       addMessage: (...args: Parameters<ConversationStore["addMessage"]>) =>
         inner.addMessage(...args),
+      appendTurn: (...args: Parameters<ConversationStore["appendTurn"]>) =>
+        inner.appendTurn(...args),
       getMessages: (id: string, limit?: number) => inner.getMessages(id, limit),
       getMessageParts: (id: string) => inner.getMessageParts(id),
       listConversations: (limit?: number) => inner.listConversations(limit),
