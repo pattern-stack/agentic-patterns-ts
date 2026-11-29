@@ -26,21 +26,43 @@ additive, with no breaking or behaviour changes.
   - `describe` is optional on the `Node` interface, so a user's own node keeps compiling. `describeTree` /
     `describeNode` refuse a node without one, by name and path (`NodeNotDescribableError`).
   - `NodeToolbox` gains `members`, the node behind each tool.
-- **agent-runtime**: a `Decision` node routes between declared branches (ADR 0012).
-  - The branch keys are the choices, quoted in the prompt. The chooser answers through `runStructured`, and Decision
-    checks the answer against a `z.enum` of the keys itself, so an undeclared answer fails before anything is
-    appended. Exactly that branch runs, and the output is `{ choice, reason, output }`.
-  - Who chooses is a `DECISION_MODES` row:
-    - `in-session`: the session's agent chooses with the transcript as history, and the turn is appended to the
-      session;
-    - `advisor`: another agent reads the transcript as context, and the session is untouched.
-  - A session is the `DecisionSession` port, `{ agent, history(), append(turn) }`. It fires the pattern hooks as
-    `Loop` and `Retry` do.
-  - `CoordinatorStep` stays, for open-ended delegation. A coordinator that only picks one of N should become a
-    `Decision`.
+- **agent-runtime**: decision models, models that answer typed questions with probabilities instead of text
+  (ADR 0012 §5, `decisions/`).
+  - **The port:**
+    - `DecisionQuestion` (`yes_no`, `choice`, `score`, `box`) and `DecisionAnswer`;
+    - a typed `DecisionInput { text, facts, attachments, context }`;
+    - `DecisionModel.ask({ input, questions })`, which returns `{ answers, model, usage }`, with each answer typed
+      per question key.
+  - **Confidence is ours**, one formula per shape over the raw probabilities (`choiceConfidence`,
+    `yesNoConfidence`, `scoreConfidence`). The provider's own confidence is dropped.
+  - **`DECISION_PROVIDERS`**, over plain `fetch`, `decisionModel({ provider, apiKey, model? })`:
+    - `typesafe` (Jev): structured state; box questions on `jev-1.14`; `longContext` raises the 64k / 32k limits to
+      262k; 429 and 529 are retried.
+    - `gemini` (Gemini decision models): labelled text through core's sections; a 262,144-token window and 1–1,000
+      questions; a safety 400 becomes `DecisionRefusedError`.
+    - Answers come back in the declared order. Published limits are enforced, and an input over one is refused,
+      never truncated.
+  - **Tests:** a contract suite runs on each provider's recorded fixture. Live tests run only when
+    `TYPESAFE_API_KEY` / `GEMINI_API_KEY` is set.
+- **agent-runtime**: `DecisionAgent` and `DecisionAgentBuilder` (ADR 0012 §6).
+  - It is a sibling of `Agent`, built inline from Persona, Background, Awareness, Judgments and Mission, with no
+    Role and no tools.
+  - It has one verb, `ask`. It answers through a decision model (probabilities), an LLM (structured output, null
+    confidence), or in-session via `DecisionAgent.fromAgent(agent, { session })`.
+  - `withFacts(schema)` checks facts before they are sent.
+  - It has the `AgentLike` shape, so `ap` finds it, and a decision-model ask is traced under its name.
+- **agent-runtime**: a `Decision` node routes between declared branches (ADR 0012 §2).
+  - `decider` is a `DecisionAgent` or `{ fn }`. `branches` is `{ key: { describe, node } }`, with `instructions` and
+    optional `facts`, `attachments` and `session` (for an advisor).
+  - `minConfidence` + `below` route an unsure answer; `default` replaces a refusal or an answer outside the
+    branches.
+  - It returns `{ choice, branch, route, confidence, probabilities?, output }`, and exactly one branch runs.
+  - `describe()` records the decider's kind and name, the threshold, `below`, `default` and the facts schema, never
+    the facts' values.
+  - `CoordinatorStep` stays, for open-ended delegation.
 - **agent-runtime**: `RunnerProtocol.carriesMessageHistory`, an optional capability. It is `true` on `AgentRunner`
   and `false` on `CodingAgentRunner`, which keeps its own session and drops `options.messageHistory`. An in-session
-  `Decision` requires it and otherwise refuses with a reason, instead of choosing without the transcript.
+  `DecisionAgent` requires it and otherwise refuses with a reason, instead of answering without the transcript.
 
 ## 0.40.1 · core 0.18.1 (2026-11-27)
 
