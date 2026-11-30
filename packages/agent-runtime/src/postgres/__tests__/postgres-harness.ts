@@ -40,6 +40,28 @@ export async function startPostgres(): Promise<TestPostgres | null> {
     return null;
   }
   const pool = new Pool({ connectionString: container.getConnectionUri(), max: 20 });
+
+  // Teardown is ordered: every client's socket closed, then the container.
+  // `pool.end()` alone resolves once each client is ASKED to end, before its
+  // socket closes, so stopping the container straight after can reach a live
+  // backend; Postgres then sends it 57P01 ("terminating connection due to
+  // administrator command"), and a client the pool has already let go has no
+  // error listener, so the error is unhandled. Hence: every client gets an
+  // error listener and an `end` promise the stop waits on.
+  let stopping = false;
+  const failures: Error[] = [];
+  const ended: Promise<void>[] = [];
+  const onError = (err: Error): void => {
+    // After the stop begins, the server going away is the point, not a failure.
+    if (stopping && (err as { code?: string }).code === "57P01") return;
+    failures.push(err);
+  };
+  pool.on("error", onError);
+  pool.on("connect", (client) => {
+    client.on("error", onError);
+    ended.push(new Promise((resolve) => client.once("end", () => resolve())));
+  });
+
   for (const statement of await conversationDdl()) await pool.query(statement);
   const db = drizzle({ client: pool }) as unknown as ConversationDatabase;
   return {
@@ -49,8 +71,18 @@ export async function startPostgres(): Promise<TestPostgres | null> {
       await pool.query("TRUNCATE agent_conversations CASCADE");
     },
     stop: async () => {
+      stopping = true;
+      // A client still checked out would make `pool.end()` wait forever: name it instead.
+      const checkedOut = pool.totalCount - pool.idleCount;
+      if (checkedOut > 0) {
+        throw new Error(`Postgres harness: ${checkedOut} client(s) still checked out at teardown`);
+      }
       await pool.end();
+      await Promise.all(ended);
       await container.stop();
+      if (failures.length > 0) {
+        throw new AggregateError(failures, "Postgres harness: connection errors during the run");
+      }
     },
   };
 }
