@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.42.0 (2026-11-29)
+
+Runtime, server and cli move to 0.42.0 in lockstep. Core stays at 0.18.1: nothing in it changed. One protocol change:
+`ConversationStore` gains `appendTurn`, and `addMessage` takes an optional `key`. A third-party store must add
+`appendTurn` to compile; callers are unaffected.
+
+### Features
+
+- **agent-runtime**: `PostgresConversationStore`, on a new subpath, `@pattern-stack/agentic-runtime/postgres`
+  (ADR 0013).
+  - It owns its tables, three hand-written Drizzle `pgTable`s: `agent_conversations`, `agent_messages` and
+    `agent_message_parts` (exported as `agentConversations`, `agentMessages`, `agentMessageParts`). Each table,
+    constraint and index name is prefixed by its owner, as the job engine's are by `job_`.
+    `@pattern-stack/agentic-runtime/postgres/schema` exports them and nothing else. An app's schema barrel
+    re-exports it, so the app's migrations create them.
+  - `drizzle-orm` is an **optional** peer. Only `src/postgres/` imports it, and the main entry never loads it, so
+    an app without Postgres installs and loads nothing new. The store imports no driver.
+  - It is scoped to a text tenant given at construction (`{ tenant }`); a single-tenant app passes `SYSTEM_TENANT`.
+    Every child row carries `tenant_id` with a composite FK to its parent's `(tenant_id, id)`, so a child can't
+    point at another tenant's row.
+  - Timestamps are `timestamptz(3)`, written from the store's clock (`{ now }`), never SQL `now()`. `kind` and
+    `status` are typed from one const list each, and their CHECKs are built from the same lists. Free text
+    (`agent_name`, `model`, a part's `type`, the append key) is `text`. Ids are lowercase uuids.
+  - An append writes its messages, their parts and `updated_at` in one transaction under the conversation's row
+    lock. It needs READ COMMITTED, and refuses a transaction at another level (`IsolationLevelError`).
+    `getMessages` reads each message with its parts in one statement. `listConversations` folds in the message
+    count, token count and last message time in one aggregate query.
+  - Beyond the protocol: `deleteConversation` (soft: it hides the conversation, its messages and its parts from
+    every read), `restoreConversation`, `purgeConversation` (hard, cascading), `setStatus`, and `userId` on
+    create.
+- **agent-runtime**: keyed turns. `appendTurn(conversationId, messages, { key })` appends a turn whole or not at
+  all.
+  - A key the conversation has already stored writes nothing. The same turn returns the stored messages; a
+    different one is refused with `AppendConflictError`.
+  - `addMessage(…, { key })` is a one-message turn. A keyless message holds no key.
+  - One fingerprint decides "the same", for every store (`turnFingerprint`).
+  - The in-memory, SQLite and Postgres stores all implement it. SQLite's events ladder moves to v6 (`append_key`,
+    `append_index`), migrated in one transaction and finished if a crash left it half-way.
+- **agent-runtime**: `conversationSessions(store)`, a session port over any `ConversationStore`, in the main
+  entry: `transcript(ref)` and `append(ref, messages, key)`, one `appendTurn` per append. Its session kinds are a
+  table (`SESSION_KINDS`). It is typed structurally and imports nothing from the job engine.
+- **agent-runtime**: `conversationStoreContract(makeStore, { label })`, the ConversationStore protocol's tests as
+  one exported vitest suite. The in-memory, SQLite and Postgres stores each run it.
+- **agent-runtime**: `MESSAGE_KINDS` / `MessageKind`, `CONVERSATION_STATUSES` / `ConversationStatus`,
+  `NewMessage`, `NewMessagePart`, `AddMessageOptions` and `AppendTurnOptions` are exported from the protocol.
+
+### Tests
+
+- The Postgres store runs the contract and its own tests:
+  - the table, constraint and index names;
+  - tenants, the composite FKs and the CHECKs;
+  - soft and hard delete;
+  - the keyed append under twenty concurrent calls, the same and differing;
+  - a turn whole or not at all;
+  - keyless rows, uuid case, isolation, positions and the clock.
+- A round trip: a `Conversation` run by a real `AgentRunner` over a mock model persists, is rehydrated, and
+  continues.
+- The Postgres tests run on a throwaway `postgres:16` container (testcontainers). They skip locally without
+  Docker; CI sets `REQUIRE_POSTGRES=1`, so there they fail instead.
+- `check:dist-contract` loads both new entries. The tarball smoke checks that they ship and are in the exports map.
+
 ## 0.41.0 (2026-11-29)
 
 Runtime, server and cli move to 0.41.0 in lockstep. Core stays at 0.18.1: nothing in it changed. Everything below is
