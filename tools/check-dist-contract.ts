@@ -31,6 +31,16 @@ const LIB_PKGS = [
   { dir: "agent-server", name: "@pattern-stack/agentic-server" },
 ] as const;
 
+/**
+ * Subpath entries beyond `index.js`, loaded the same way. Their optional peers
+ * (drizzle-orm for `./postgres`) are workspace devDependencies, so they
+ * resolve here; a consumer without them never loads these entries.
+ */
+const SUBPATH_ENTRIES = [
+  { dir: "agent-runtime", subpath: "postgres", file: "postgres/index.js" },
+  { dir: "agent-runtime", subpath: "postgres/schema", file: "postgres/schema.js" },
+] as const;
+
 const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
 const ok = (s: string) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
 function fail(s: string): never {
@@ -78,6 +88,21 @@ console.log("  esm ${pkg.name}: " + n + " exports");`;
     execFileSync("node", ["--input-type=module", "-e", esmProbe], { stdio: "inherit" });
   } catch {
     fail(`${pkg.name}: ESM import contract failed`);
+  }
+}
+
+for (const entry of SUBPATH_ENTRIES) {
+  const esm = join(ROOT, "packages", entry.dir, "dist", entry.file);
+  if (!existsSync(esm)) fail(`${entry.dir} ./${entry.subpath}: missing esm entry ${esm}`);
+  const probe = `
+const m = await import(${JSON.stringify(pathToFileURL(esm).href)});
+const n = Object.keys(m).length;
+if (n === 0) throw new Error("ESM import exposed no exports");
+console.log("  esm ${entry.dir}/${entry.subpath}: " + n + " exports");`;
+  try {
+    execFileSync("node", ["--input-type=module", "-e", probe], { stdio: "inherit" });
+  } catch {
+    fail(`${entry.dir} ./${entry.subpath}: ESM import contract failed`);
   }
 }
 

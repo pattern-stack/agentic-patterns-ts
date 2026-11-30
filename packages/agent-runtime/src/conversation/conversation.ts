@@ -17,6 +17,7 @@ import type {
   ToolExecutor,
 } from "../runner/types.js";
 import { toSSEMapping } from "../transport/sse-formatter.js";
+import { newId as generateUUID } from "./ids.js";
 import type { ConversationStore } from "./store.js";
 
 // ---------------------------------------------------------------------------
@@ -540,16 +541,4 @@ function toStateDeltaPart(event: AgentEvent): StateDeltaPart | null {
     };
   }
   return { type: "state_delta", metadata: { event: mapping.name, ...mapping.payload } };
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-let _counter = 0;
-function generateUUID(): string {
-  if (typeof globalThis !== "undefined" && "crypto" in globalThis) {
-    return (globalThis as unknown as { crypto: { randomUUID(): string } }).crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${(++_counter).toString(36)}`;
 }

@@ -149,7 +149,7 @@ describe("SqliteMemoryStore (impl-specific)", () => {
       memory.close();
       events.close();
       expect(userVersion(memoryPath)).toBe(1);
-      expect(userVersion(eventsPath)).toBe(5);
+      expect(userVersion(eventsPath)).toBe(6);
 
       // A store pointed at a hand-built v1 MEMORY file never creates the
       // event ladder's tables.

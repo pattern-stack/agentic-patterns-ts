@@ -264,7 +264,25 @@ CREATE TABLE IF NOT EXISTS conversation_message_parts (
 CREATE INDEX IF NOT EXISTS idx_conv_parts_message ON conversation_message_parts(message_id, position);
 `;
 
-const TARGET_SCHEMA_VERSION = 5;
+/**
+ * v6 — the keyed append (`AppendTurnOptions.key`): `append_key` names the
+ * turn a message was written in and `append_index` its place in that turn,
+ * both NULL for a message appended without a key (every pre-v6 row). The
+ * partial unique index makes a key's turn one set of rows. Applied by
+ * `_migrateV6`: in one transaction with its `user_version`, and only the
+ * columns that are missing, so a file a crash left half-way is finished.
+ * Same downgrade caveat as v2–v5: a v6 DB opened by an older runtime throws.
+ */
+const SCHEMA_V6_COLUMNS: ReadonlyArray<readonly [name: string, ddl: string]> = [
+  ["append_key", "ALTER TABLE conversation_messages ADD COLUMN append_key TEXT"],
+  ["append_index", "ALTER TABLE conversation_messages ADD COLUMN append_index INTEGER"],
+];
+const SCHEMA_V6_INDEX = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_messages_append_key
+  ON conversation_messages(conversation_id, append_key, append_index) WHERE append_key IS NOT NULL;
+`;
+
+const TARGET_SCHEMA_VERSION = 6;
 
 // ---------------------------------------------------------------------------
 // Implementation
@@ -479,12 +497,36 @@ export class EventStore {
       version = 5;
     }
 
+    if (version < 6) {
+      this._migrateV6();
+      version = 6;
+    }
+
     if (version !== TARGET_SCHEMA_VERSION) {
       throw new Error(
         `event-store schema version mismatch: db is ${version}, expected ${TARGET_SCHEMA_VERSION}`,
       );
     }
     this._db.exec(`PRAGMA user_version = ${TARGET_SCHEMA_VERSION}`);
+  }
+
+  /** v6, all or nothing: the missing columns, the index and the version in one transaction. */
+  private _migrateV6(): void {
+    const present = new Set(
+      (
+        this._db.prepare("PRAGMA table_info(conversation_messages)").all() as { name: string }[]
+      ).map((c) => c.name),
+    );
+    this._db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const [name, ddl] of SCHEMA_V6_COLUMNS) if (!present.has(name)) this._db.exec(ddl);
+      this._db.exec(SCHEMA_V6_INDEX);
+      this._db.exec("PRAGMA user_version = 6");
+      this._db.exec("COMMIT");
+    } catch (err) {
+      this._db.exec("ROLLBACK");
+      throw err;
+    }
   }
 }
 

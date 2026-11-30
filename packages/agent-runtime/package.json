@@ -23,6 +23,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres/index.d.ts",
+      "default": "./dist/postgres/index.js"
+    },
+    "./postgres/schema": {
+      "types": "./dist/postgres/schema.d.ts",
+      "default": "./dist/postgres/schema.js"
     }
   },
   "files": ["dist"],
@@ -37,6 +45,7 @@
   "peerDependencies": {
     "@opentelemetry/api": "^1.0.0",
     "better-sqlite3": "^12.0.0",
+    "drizzle-orm": "^1.0.0-rc.4",
     "langfuse": "^3.0.0",
     "vitest": "^3.0.0",
     "zod": "^3.25.0 || ^4.1.8"
@@ -52,6 +61,9 @@
       "optional": true
     },
     "vitest": {
+      "optional": true
+    },
+    "drizzle-orm": {
       "optional": true
     }
   },
@@ -71,10 +83,16 @@
   },
   "devDependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.215",
+    "@testcontainers/postgresql": "^12.0.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^25.6.0",
+    "@types/pg": "^8.23.1",
     "better-sqlite3": "^12.0.0",
+    "drizzle-kit": "1.0.0-rc.4",
+    "drizzle-orm": "1.0.0-rc.4",
     "msw": "^2.7.0",
+    "pg": "^8.21.0",
+    "testcontainers": "^12.0.0",
     "tsup": "^8.3.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0",

@@ -4,17 +4,23 @@
  * Ported from Python: systems/stores/base.py
  */
 
+import { newId as generateId } from "./ids.js";
+import { assertTurn, replayedTurn } from "./turns.js";
+
 // ---------------------------------------------------------------------------
-// ID generation
+// Vocabulary
 // ---------------------------------------------------------------------------
 
-let _counter = 0;
-function generateId(): string {
-  if (typeof globalThis !== "undefined" && "crypto" in globalThis) {
-    return (globalThis as unknown as { crypto: { randomUUID(): string } }).crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${(++_counter).toString(36)}`;
-}
+/**
+ * The two kinds of stored message, the one list: the message type, a SQL
+ * store's CHECK constraint and a row parser are all typed from it.
+ */
+export const MESSAGE_KINDS = ["request", "response"] as const;
+export type MessageKind = (typeof MESSAGE_KINDS)[number];
+
+/** A conversation's status, the one list (`StoredConversationSummary.status`). */
+export const CONVERSATION_STATUSES = ["active", "completed", "error"] as const;
+export type ConversationStatus = (typeof CONVERSATION_STATUSES)[number];
 
 // ---------------------------------------------------------------------------
 // Stored record types
@@ -34,7 +40,7 @@ export interface StoredConversation {
 export interface StoredMessage {
   readonly id: string;
   readonly conversationId: string;
-  readonly kind: "request" | "response";
+  readonly kind: MessageKind;
   readonly runId?: string;
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -65,7 +71,7 @@ export interface StoredConversationSummary {
   readonly conversationId: string;
   readonly agentName: string;
   readonly model: string;
-  readonly status: "active" | "completed" | "error";
+  readonly status: ConversationStatus;
   readonly messageCount: number;
   readonly tokenCount: number;
   readonly startedAt: Date;
@@ -99,6 +105,52 @@ export interface CreateConversationOptions {
   readonly metadata?: Record<string, unknown>;
 }
 
+/** A part as `addMessage` takes it: the store assigns its id and position. */
+export interface NewMessagePart {
+  readonly type: string;
+  readonly content?: string;
+  readonly metadata?: Record<string, unknown>;
+}
+
+/** Options accepted by `ConversationStore.addMessage`. */
+export interface AddMessageOptions {
+  /** The run that produced the message. */
+  readonly runId?: string;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  /**
+   * The append key: `addMessage(…, { key })` is `appendTurn` of a one-message
+   * turn (`AppendTurnOptions.key`). Omitted -> every call stores a new message.
+   */
+  readonly key?: string;
+}
+
+/** A message as `appendTurn` takes it: its kind, parts, run and tokens. */
+export interface NewMessage {
+  readonly kind: MessageKind;
+  readonly parts: readonly NewMessagePart[];
+  readonly runId?: string;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+}
+
+/** Options accepted by `ConversationStore.appendTurn`. */
+export interface AppendTurnOptions {
+  /**
+   * The turn's key: idempotency for a replayed write. A key is scoped to its
+   * conversation and names one turn (one or more messages). Appending a key
+   * the conversation already has writes nothing: a turn that matches the
+   * stored one (the same messages, by kind, parts, run and tokens) returns
+   * the stored messages; one that differs is refused with
+   * `AppendConflictError`.
+   *
+   * A durable job that replays a step names the turn by what produced it
+   * (run, step and call), so a replay never writes the turn twice, and a
+   * replay that produced different turns is refused rather than mixed in.
+   */
+  readonly key: string;
+}
+
 /** Structured conversation persistence protocol. */
 export interface ConversationStore {
   createConversation(
@@ -114,20 +166,28 @@ export interface ConversationStore {
     updates: Record<string, unknown>,
   ): Promise<StoredConversation>;
 
+  /**
+   * Append a message and its parts (written together: a reader never sees a
+   * message without its parts). With `options.key` it is `appendTurn` of a
+   * one-message turn.
+   */
   addMessage(
     conversationId: string,
-    kind: "request" | "response",
-    parts: Array<{
-      type: string;
-      content?: string;
-      metadata?: Record<string, unknown>;
-    }>,
-    options?: {
-      runId?: string;
-      inputTokens?: number;
-      outputTokens?: number;
-    },
+    kind: MessageKind,
+    parts: readonly NewMessagePart[],
+    options?: AddMessageOptions,
   ): Promise<StoredMessage>;
+
+  /**
+   * Append a turn: its messages, in order, at the conversation's next
+   * positions, all written or none. Keyed and idempotent
+   * (`AppendTurnOptions.key`); a turn holds at least one message.
+   */
+  appendTurn(
+    conversationId: string,
+    messages: readonly NewMessage[],
+    options: AppendTurnOptions,
+  ): Promise<StoredMessage[]>;
 
   getMessages(conversationId: string, limit?: number): Promise<StoredMessage[]>;
 
@@ -150,6 +210,8 @@ export class InMemoryConversationStore implements ConversationStore {
   private _conversations = new Map<string, StoredConversation>();
   private _messages = new Map<string, StoredMessage[]>();
   private _parts = new Map<string, StoredMessagePart[]>();
+  /** Per conversation: append key -> the turn it stored. */
+  private _keys = new Map<string, Map<string, StoredMessage[]>>();
 
   async createConversation(
     agentName: string,
@@ -171,6 +233,7 @@ export class InMemoryConversationStore implements ConversationStore {
     };
     this._conversations.set(conv.id, conv);
     this._messages.set(conv.id, []);
+    this._keys.set(conv.id, new Map());
     return conv;
   }
 
@@ -197,49 +260,69 @@ export class InMemoryConversationStore implements ConversationStore {
 
   async addMessage(
     conversationId: string,
-    kind: "request" | "response",
-    parts: Array<{
-      type: string;
-      content?: string;
-      metadata?: Record<string, unknown>;
-    }>,
-    options?: {
-      runId?: string;
-      inputTokens?: number;
-      outputTokens?: number;
-    },
+    kind: MessageKind,
+    parts: readonly NewMessagePart[],
+    options?: AddMessageOptions,
   ): Promise<StoredMessage> {
+    const { key, ...rest } = options ?? {};
+    const message: NewMessage = { kind, parts, ...rest };
+    const [stored] =
+      key === undefined
+        ? this._write(conversationId, [message], undefined)
+        : await this.appendTurn(conversationId, [message], { key });
+    if (!stored) throw new Error("addMessage: the store wrote no message");
+    return stored;
+  }
+
+  async appendTurn(
+    conversationId: string,
+    messages: readonly NewMessage[],
+    options: AppendTurnOptions,
+  ): Promise<StoredMessage[]> {
+    assertTurn(messages);
+    const stored = this._keys.get(conversationId)?.get(options.key);
+    if (stored) return replayedTurn(conversationId, options.key, stored, messages);
+    return this._write(conversationId, messages, options.key);
+  }
+
+  /** Store messages in order (synchronous, so nothing interleaves), recording the key. */
+  private _write(
+    conversationId: string,
+    messages: readonly NewMessage[],
+    key: string | undefined,
+  ): StoredMessage[] {
     const convMessages = this._messages.get(conversationId);
-    if (!convMessages) {
+    const keys = this._keys.get(conversationId);
+    if (!convMessages || !keys) {
       throw new Error(`Conversation not found: ${conversationId}`);
     }
-
-    const messageId = generateId();
     const now = new Date();
-    const storedParts: StoredMessagePart[] = parts.map((p, index) => ({
-      id: generateId(),
-      messageId,
-      type: p.type,
-      content: p.content,
-      metadata: p.metadata ?? {},
-      position: index,
-      createdAt: now,
-    }));
-
-    const msg: StoredMessage = {
-      id: messageId,
-      conversationId,
-      kind,
-      runId: options?.runId,
-      inputTokens: options?.inputTokens ?? 0,
-      outputTokens: options?.outputTokens ?? 0,
-      createdAt: now,
-      parts: storedParts,
-    };
-
-    convMessages.push(msg);
-    this._parts.set(messageId, storedParts);
-    return msg;
+    const written = messages.map((m): StoredMessage => {
+      const messageId = generateId();
+      const storedParts: StoredMessagePart[] = m.parts.map((p, index) => ({
+        id: generateId(),
+        messageId,
+        type: p.type,
+        content: p.content,
+        metadata: p.metadata ?? {},
+        position: index,
+        createdAt: now,
+      }));
+      this._parts.set(messageId, storedParts);
+      return {
+        id: messageId,
+        conversationId,
+        kind: m.kind,
+        runId: m.runId,
+        inputTokens: m.inputTokens ?? 0,
+        outputTokens: m.outputTokens ?? 0,
+        createdAt: now,
+        parts: storedParts,
+      };
+    });
+    convMessages.push(...written);
+    if (key !== undefined) keys.set(key, written);
+    return written;
   }
 
   async getMessages(conversationId: string, limit?: number): Promise<StoredMessage[]> {

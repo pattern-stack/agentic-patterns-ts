@@ -39,7 +39,7 @@ axes.
 
 | Store | Responsibility | Current state | ADK analog |
 |---|---|---|---|
-| **ConversationStore** | thread/session message + turn history (the dialogue you *replay*) | ✅ exists — protocol is **`ConversationStoreProtocol`**; in-mem impl **mis-named `MemoryStore`** (`conversation/store.ts:59,94`) | `SessionService` (`session.events`) |
+| **ConversationStore** | thread/session message + turn history (the dialogue you *replay*) | ✅ protocol **`ConversationStore`** (`conversation/store.ts`), impls **`InMemoryConversationStore`**, **`SQLiteConversationStore`** (`storage/conversation-store.ts`) and **`PostgresConversationStore`** (the runtime's `./postgres` subpath, owning its tables, [ADR 0013](adr/0013-postgres-conversation-store.md)); every impl passes `conversationStoreContract` (`conversation/contract.ts`); `appendTurn` is an atomic, keyed append | `SessionService` (`session.events`) |
 | **EventStore** | raw event-stream log — every bus event → a row (SQLite) | ✅ exists — `storage/event-store.ts:94` + `SQLiteExporter` | ADK events (partial) |
 | **RunStore** | aggregated **run records** — one row per run (tokens, step metrics, finish, status, trace) — the execution you *analyze* | ❌ **#117**. Extends `EventStore`; spec = canvas-workstation `EvalStore` **minus** its eval overlay | ADK eval/run logs (no clean 1:1) |
 | **MemoryStore** | **cross-session recall** — search facts from past sessions into the current one | ✅ Phase 1 complete (#417–#422) — protocol **`MemoryStore`** + impls **`InMemoryMemoryStore`** (`memory/store.ts`) and **`SqliteMemoryStore`** (`memory/sqlite-store.ts`, FTS5/bm25, its OWN db file + `user_version` ladder, `loadMemoryStore()` soft-degrades); conformance kit `runMemoryStoreConformance` (`memory/conformance.ts`) is the portability contract (ADR-0007) and both impls pass it; agent surface `MemoryToolbox`/`memoryCapability` (`memory/toolbox.ts`) + turn-1 `assembleRecall` (`memory/recall.ts`). Compositional layer (ADR-0008 promotion/overlay) is Phase B | `MemoryService` |
@@ -92,7 +92,8 @@ Sequential/Parallel AND coordinator delegation; see `docs/node-context.md` #99.)
 
 ## The `Session` aggregate (deferred, ADK-Session-shaped)
 
-There is **no "SessionStore."** ADK has two things: `SessionService` (the durable service =
+There is **no "SessionStore" store.** (`conversationSessions`, in the runtime's main
+entry, is a thin port over any `ConversationStore` for a durable job's agent step, not this aggregate.) ADK has two things: `SessionService` (the durable service =
 our `ConversationStore`) and a `Session` object = one thread's `{ .events (conversation),
 .state (scratchpad), ids }`. A `Session { conversation, scratchpad, id }` aggregate mirrors ADK 1:1
 and is the natural home for "the shared context of a thread." **Deferred** because it's an aggregate

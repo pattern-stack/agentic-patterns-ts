@@ -14,6 +14,7 @@
  */
 
 import type { Exchange } from "./conversation.js";
+import { newId as generateUUID } from "./ids.js";
 import type { StoredMessage, StoredMessagePart } from "./store.js";
 
 /**
@@ -89,12 +90,4 @@ function joinTextParts(parts: readonly StoredMessagePart[]): string {
     .map((p) => p.content)
     .filter((c): c is string => typeof c === "string" && c.length > 0)
     .join("\n\n");
-}
-
-let _counter = 0;
-function generateUUID(): string {
-  if (typeof globalThis !== "undefined" && "crypto" in globalThis) {
-    return (globalThis as unknown as { crypto: { randomUUID(): string } }).crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${(++_counter).toString(36)}`;
 }

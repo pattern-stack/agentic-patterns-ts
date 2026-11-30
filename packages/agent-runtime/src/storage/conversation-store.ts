@@ -24,29 +24,23 @@
  */
 
 import type { Statement } from "better-sqlite3";
+import { newId as generateId } from "../conversation/ids.js";
 import type {
+  AddMessageOptions,
+  AppendTurnOptions,
   ConversationStore,
   CreateConversationOptions,
+  MessageKind,
+  NewMessage,
+  NewMessagePart,
   StoredConversation,
   StoredConversationSummary,
   StoredMessage,
   StoredMessagePart,
 } from "../conversation/store.js";
+import { assertTurn, replayedTurn } from "../conversation/turns.js";
 import { EvalStore } from "./eval-store.js";
 import type { EventStoreOptions } from "./event-store.js";
-
-// ---------------------------------------------------------------------------
-// ID generation (mirrors run-store.ts/eval-store.ts's local generateId —
-// deliberately not shared; see run-store.ts:26-32 precedent)
-// ---------------------------------------------------------------------------
-
-let _counter = 0;
-function generateId(): string {
-  if (typeof globalThis !== "undefined" && "crypto" in globalThis) {
-    return (globalThis as unknown as { crypto: { randomUUID(): string } }).crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${(++_counter).toString(36)}`;
-}
 
 // ---------------------------------------------------------------------------
 // Implementation
@@ -62,6 +56,7 @@ export class SQLiteConversationStore extends EvalStore implements ConversationSt
   private readonly _addPartStmt: Statement;
   private readonly _getMessagesStmt: Statement;
   private readonly _getMessagesLimitStmt: Statement;
+  private readonly _getTurnByKeyStmt: Statement;
   private readonly _getPartsStmt: Statement;
 
   constructor(opts: EventStoreOptions) {
@@ -104,8 +99,9 @@ export class SQLiteConversationStore extends EvalStore implements ConversationSt
 
     this._addMessageStmt = this._db.prepare(`
       INSERT INTO conversation_messages (
-        id, conversation_id, kind, run_id, input_tokens, output_tokens, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        id, conversation_id, kind, run_id, input_tokens, output_tokens, created_at, append_key,
+        append_index
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     this._addPartStmt = this._db.prepare(`
@@ -125,6 +121,12 @@ export class SQLiteConversationStore extends EvalStore implements ConversationSt
         SELECT * FROM conversation_messages WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?
       ) sub
       ORDER BY seq ASC
+    `);
+
+    // The keyed append's read: the turn a key already stored, in order (v6).
+    this._getTurnByKeyStmt = this._db.prepare(`
+      SELECT * FROM conversation_messages WHERE conversation_id = ? AND append_key = ?
+      ORDER BY append_index ASC
     `);
 
     // Parts have no own created_at column — they're written atomically with
@@ -177,81 +179,136 @@ export class SQLiteConversationStore extends EvalStore implements ConversationSt
 
   async addMessage(
     conversationId: string,
-    kind: "request" | "response",
-    parts: Array<{ type: string; content?: string; metadata?: Record<string, unknown> }>,
-    options?: { runId?: string; inputTokens?: number; outputTokens?: number },
+    kind: MessageKind,
+    parts: readonly NewMessagePart[],
+    options?: AddMessageOptions,
   ): Promise<StoredMessage> {
+    const { key, ...rest } = options ?? {};
+    const message: NewMessage = { kind, parts, ...rest };
+    const [stored] =
+      key === undefined
+        ? await this._append(conversationId, [message], undefined)
+        : await this.appendTurn(conversationId, [message], { key });
+    if (!stored) throw new Error("addMessage: the store wrote no message");
+    return stored;
+  }
+
+  async appendTurn(
+    conversationId: string,
+    messages: readonly NewMessage[],
+    options: AppendTurnOptions,
+  ): Promise<StoredMessage[]> {
+    assertTurn(messages);
+    return this._append(conversationId, messages, options.key);
+  }
+
+  /** The turn a key already stored, or null. Synchronous: it runs inside `_append`'s transaction. */
+  private _storedTurn(conversationId: string, key: string): StoredMessage[] | null {
+    const rows = this._getTurnByKeyStmt.all(conversationId, key) as RawMessageRow[];
+    if (rows.length === 0) return null;
+    return rows.map((row) =>
+      rowToMessage(row, (this._getPartsStmt.all(row.id) as RawPartRow[]).map(rowToPart)),
+    );
+  }
+
+  /**
+   * Write messages, their parts and the conversation's `touch` in one
+   * transaction. `BEGIN IMMEDIATE` takes the write lock before the key is
+   * read, so another connection cannot write the key in between; if one did
+   * anyway (the unique index refuses the insert), the key's stored turn is
+   * the answer, exactly as if the read had found it.
+   *
+   * Transactions run via explicit `exec("BEGIN")` / `COMMIT` / `ROLLBACK`,
+   * NOT `db.transaction()`: the driver contract the stores are written against
+   * is prepare/exec/close only (see `load.ts` `wrapBunDatabase`). All
+   * statements are synchronous, so nothing interleaves in this process.
+   */
+  private async _append(
+    conversationId: string,
+    messages: readonly NewMessage[],
+    key: string | undefined,
+  ): Promise<StoredMessage[]> {
     const existing = await this.getConversation(conversationId);
     if (!existing) {
       throw new Error(`Conversation not found: ${conversationId}`);
     }
+    // Synchronous from BEGIN to COMMIT: no await, so no other call on this
+    // connection can start a transaction inside this one.
+    const replay = (): StoredMessage[] | null => {
+      if (key === undefined) return null;
+      const stored = this._storedTurn(conversationId, key);
+      return stored && replayedTurn(conversationId, key, stored, messages);
+    };
 
-    const messageId = generateId();
     const now = new Date();
     const nowIso = now.toISOString();
-    const inputTokens = options?.inputTokens ?? 0;
-    const outputTokens = options?.outputTokens ?? 0;
-
-    // One message INSERT + N part INSERTs + the conversation's `touch` UPDATE
-    // must land atomically. Transactions run via explicit `exec("BEGIN")` /
-    // `COMMIT` / `ROLLBACK`, NOT `db.transaction()`: the driver contract the
-    // stores are written against is prepare/exec/close only (see `load.ts`
-    // `wrapBunDatabase` — the bun:sqlite adapter exposes exactly that surface,
-    // and `.transaction()` would throw at runtime under Bun even though
-    // better-sqlite3 tests pass under Node). All statements are synchronous,
-    // so nothing can interleave between BEGIN and COMMIT.
-    this._db.exec("BEGIN");
-    let storedParts: StoredMessagePart[];
+    this._db.exec("BEGIN IMMEDIATE");
+    let written: StoredMessage[];
     try {
-      this._addMessageStmt.run(
-        messageId,
-        conversationId,
-        kind,
-        options?.runId ?? null,
-        inputTokens,
-        outputTokens,
-        nowIso,
-      );
-
-      storedParts = parts.map((p, index) => {
-        const partId = generateId();
-        const metadata = p.metadata ?? {};
-        this._addPartStmt.run(
-          partId,
+      const found = replay();
+      if (found) {
+        this._db.exec("COMMIT");
+        return found;
+      }
+      written = messages.map((m, n) => {
+        const messageId = generateId();
+        const inputTokens = m.inputTokens ?? 0;
+        const outputTokens = m.outputTokens ?? 0;
+        this._addMessageStmt.run(
           messageId,
-          p.type,
-          p.content ?? null,
-          JSON.stringify(metadata),
-          index,
+          conversationId,
+          m.kind,
+          m.runId ?? null,
+          inputTokens,
+          outputTokens,
+          nowIso,
+          key ?? null,
+          key === undefined ? null : n,
         );
+        const storedParts = m.parts.map((p, index): StoredMessagePart => {
+          const partId = generateId();
+          const metadata = p.metadata ?? {};
+          this._addPartStmt.run(
+            partId,
+            messageId,
+            p.type,
+            p.content ?? null,
+            JSON.stringify(metadata),
+            index,
+          );
+          return {
+            id: partId,
+            messageId,
+            type: p.type,
+            content: p.content,
+            metadata,
+            position: index,
+            createdAt: now,
+          };
+        });
         return {
-          id: partId,
-          messageId,
-          type: p.type,
-          content: p.content,
-          metadata,
-          position: index,
+          id: messageId,
+          conversationId,
+          kind: m.kind,
+          runId: m.runId,
+          inputTokens,
+          outputTokens,
           createdAt: now,
+          parts: storedParts,
         };
       });
-
       this._touchConvStmt.run(nowIso, conversationId);
       this._db.exec("COMMIT");
     } catch (err) {
       this._db.exec("ROLLBACK");
+      // Another connection wrote this key first: its turn is the answer.
+      if (isUniqueViolation(err)) {
+        const found = replay();
+        if (found) return found;
+      }
       throw err;
     }
-
-    return {
-      id: messageId,
-      conversationId,
-      kind,
-      runId: options?.runId,
-      inputTokens,
-      outputTokens,
-      createdAt: now,
-      parts: storedParts,
-    };
+    return written;
   }
 
   async getMessages(conversationId: string, limit?: number): Promise<StoredMessage[]> {
@@ -323,7 +380,7 @@ interface RawMessageRow {
   seq: number;
   id: string;
   conversation_id: string;
-  kind: "request" | "response";
+  kind: MessageKind;
   run_id: string | null;
   input_tokens: number;
   output_tokens: number;
@@ -374,6 +431,12 @@ interface RawSummaryRow {
   messageCount: number;
   tokenCount: number;
   lastMessageAt: string | null;
+}
+
+/** SQLite's unique-constraint failure, by either driver's code. */
+function isUniqueViolation(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code.startsWith("SQLITE_CONSTRAINT");
 }
 
 function parseJsonRecord(s: string): Record<string, unknown> {

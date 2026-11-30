@@ -1,28 +1,17 @@
 /**
- * SQLiteConversationStore unit tests (spec `.ai-docs/stacks/playground-
- * upgrades/port-map.md` § 4.1). Uses an in-memory SQLite database
- * (run-store.test.ts precedent), plus an on-disk test for the v4 -> v5
- * migration.
+ * SQLiteConversationStore beyond the protocol: its migrations, its loader and
+ * its driver surface. The protocol itself is `conversationStoreContract`
+ * (`sqlite-conversation-store.contract.test.ts`).
  */
 
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { ConversationStore } from "../../conversation/store.js";
+import { describe, expect, it } from "vitest";
+import { AppendConflictError } from "../../conversation/turns.js";
 import { SQLiteConversationStore } from "../conversation-store.js";
 import { EvalStore } from "../eval-store.js";
 import { EventStore } from "../event-store.js";
 
 describe("SQLiteConversationStore", () => {
-  let store: SQLiteConversationStore;
-
-  beforeEach(() => {
-    store = new SQLiteConversationStore({ path: ":memory:", Database });
-  });
-
-  afterEach(() => {
-    store.close();
-  });
-
   describe("v4 -> v5 migration", () => {
     it("migrates a hand-built v4 DB in place; existing rows survive, conversation tables usable", async () => {
       const fs = require("node:fs") as typeof import("node:fs");
@@ -123,182 +112,113 @@ describe("SQLiteConversationStore", () => {
     });
   });
 
-  describe("createConversation / getConversation", () => {
-    it("creates and reads back a conversation", async () => {
-      const conv = await store.createConversation("TestAgent", "gpt-4");
-      expect(conv.id).toBeTruthy();
-      expect(conv.agentName).toBe("TestAgent");
-      expect(conv.model).toBe("gpt-4");
-      expect(conv.createdAt).toBeInstanceOf(Date);
-      expect(conv.updatedAt).toBeInstanceOf(Date);
-      expect(conv.metadata).toEqual({});
+  describe("v5 -> v6 migration (the append key)", () => {
+    const fs = require("node:fs") as typeof import("node:fs");
+    const os = require("node:os") as typeof import("node:os");
+    const path = require("node:path") as typeof import("node:path");
 
-      const fetched = await store.getConversation(conv.id);
-      expect(fetched).toEqual(conv);
+    /** A v6 file walked back: `drop` names the v6 columns to remove, user_version 5. */
+    function v5File(drop: readonly string[]): { dir: string; dbPath: string } {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "conversationstore-v6-"));
+      const dbPath = path.join(dir, "events.db");
+      new EventStore({ path: dbPath, Database }).close();
+      const raw = new Database(dbPath);
+      raw.exec("DROP INDEX idx_conv_messages_append_key");
+      for (const column of drop)
+        raw.exec(`ALTER TABLE conversation_messages DROP COLUMN ${column}`);
+      raw.exec(`
+        INSERT INTO conversations (id, agent_name, model, metadata, created_at, updated_at)
+          VALUES ('c1', 'agent', 'model', '{}', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
+        INSERT INTO conversation_messages (id, conversation_id, kind, input_tokens, output_tokens, created_at)
+          VALUES ('m1', 'c1', 'request', 0, 0, '2026-11-01T00:00:00.000Z');
+      `);
+      raw.pragma("user_version = 5");
+      raw.close();
+      return { dir, dbPath };
+    }
+
+    async function opensAtV6(dbPath: string): Promise<void> {
+      const cs = new SQLiteConversationStore({ path: dbPath, Database });
+      expect((await cs.getMessages("c1")).map((m) => m.id)).toEqual(["m1"]);
+      const parts = [{ type: "text", content: "a" }];
+      const first = await cs.addMessage("c1", "response", parts, { key: "k" });
+      const again = await cs.addMessage("c1", "response", parts, { key: "k" });
+      expect(again.id).toBe(first.id);
+      expect(await cs.getMessages("c1")).toHaveLength(2);
+      cs.close();
+      const check = new Database(dbPath);
+      expect(check.pragma("user_version", { simple: true })).toBe(6);
+      check.close();
+    }
+
+    it("adds the append columns to a v5 file; old messages survive and a key is honoured", async () => {
+      const { dir, dbPath } = v5File(["append_key", "append_index"]);
+      await opensAtV6(dbPath);
+      fs.rmSync(dir, { recursive: true, force: true });
     });
 
-    it("returns null for an unknown conversation", async () => {
-      expect(await store.getConversation("nope")).toBeNull();
-    });
-  });
-
-  describe("updateConversation", () => {
-    it("merges metadata and bumps updatedAt", async () => {
-      const conv = await store.createConversation("Agent", "model");
-      const updated = await store.updateConversation(conv.id, { topic: "testing" });
-      expect(updated.metadata).toEqual({ topic: "testing" });
-      expect(updated.updatedAt.getTime()).toBeGreaterThanOrEqual(conv.updatedAt.getTime());
-
-      const merged = await store.updateConversation(conv.id, { extra: 1 });
-      expect(merged.metadata).toEqual({ topic: "testing", extra: 1 });
-    });
-
-    it("throws on update of an unknown conversation", async () => {
-      await expect(store.updateConversation("nope", {})).rejects.toThrow("Conversation not found");
-    });
-  });
-
-  describe("addMessage / getMessages / getMessageParts", () => {
-    it("adds a message with ordered parts, position assigned by insertion index", async () => {
-      const conv = await store.createConversation("Agent", "model");
-      const msg = await store.addMessage(conv.id, "request", [
-        { type: "user_prompt", content: "Hello" },
-        { type: "context", content: "extra", metadata: { source: "test" } },
-      ]);
-
-      expect(msg.conversationId).toBe(conv.id);
-      expect(msg.kind).toBe("request");
-      expect(msg.parts).toHaveLength(2);
-      expect(msg.parts[0]?.position).toBe(0);
-      expect(msg.parts[1]?.position).toBe(1);
-      expect(msg.parts[1]?.metadata).toEqual({ source: "test" });
-
-      const parts = await store.getMessageParts(msg.id);
-      expect(parts.map((p) => p.position)).toEqual([0, 1]);
-      expect(parts.map((p) => p.type)).toEqual(["user_prompt", "context"]);
-    });
-
-    it("stores runId + token counts on a response message", async () => {
-      const conv = await store.createConversation("Agent", "model");
-      const msg = await store.addMessage(conv.id, "response", [{ type: "text", content: "Hi" }], {
-        runId: "run-123",
-        inputTokens: 100,
-        outputTokens: 50,
-      });
-      expect(msg.runId).toBe("run-123");
-      expect(msg.inputTokens).toBe(100);
-      expect(msg.outputTokens).toBe(50);
-
-      const [reread] = await store.getMessages(conv.id);
-      expect(reread?.runId).toBe("run-123");
-    });
-
-    it("defaults token counts to 0 and leaves runId undefined when omitted", async () => {
-      const conv = await store.createConversation("Agent", "model");
-      const msg = await store.addMessage(conv.id, "request", [{ type: "text", content: "hi" }]);
-      expect(msg.inputTokens).toBe(0);
-      expect(msg.outputTokens).toBe(0);
-      expect(msg.runId).toBeUndefined();
-    });
-
-    it("throws on addMessage for an unknown conversation", async () => {
-      await expect(store.addMessage("nope", "request", [])).rejects.toThrow(
-        "Conversation not found",
-      );
-    });
-
-    it("returns messages ASC by insertion order, each with its parts", async () => {
-      const conv = await store.createConversation("Agent", "model");
-      await store.addMessage(conv.id, "request", [{ type: "text", content: "first" }]);
-      await store.addMessage(conv.id, "response", [{ type: "text", content: "second" }]);
-      await store.addMessage(conv.id, "request", [{ type: "text", content: "third" }]);
-
-      const msgs = await store.getMessages(conv.id);
-      expect(msgs).toHaveLength(3);
-      expect(msgs.map((m) => m.parts[0]?.content)).toEqual(["first", "second", "third"]);
-      expect(msgs.map((m) => m.kind)).toEqual(["request", "response", "request"]);
-    });
-
-    it("honors limit as 'last N in original order' (InMemory parity)", async () => {
-      const conv = await store.createConversation("Agent", "model");
-      await store.addMessage(conv.id, "request", [{ type: "text", content: "first" }]);
-      await store.addMessage(conv.id, "response", [{ type: "text", content: "second" }]);
-      await store.addMessage(conv.id, "request", [{ type: "text", content: "third" }]);
-
-      const msgs = await store.getMessages(conv.id, 2);
-      expect(msgs).toHaveLength(2);
-      expect(msgs.map((m) => m.parts[0]?.content)).toEqual(["second", "third"]);
-    });
-
-    it("returns an empty array for an unknown conversation's messages (no throw)", async () => {
-      expect(await store.getMessages("nope")).toEqual([]);
-    });
-
-    it("returns an empty array for an unknown message's parts (no throw)", async () => {
-      expect(await store.getMessageParts("nope")).toEqual([]);
+    it("finishes a file a crash left half-migrated (one column added, still v5)", async () => {
+      const { dir, dbPath } = v5File(["append_index"]);
+      await opensAtV6(dbPath);
+      fs.rmSync(dir, { recursive: true, force: true });
     });
   });
 
-  describe("listConversations", () => {
-    it("lists newest-created first with messageCount/tokenCount/lastMessageAt aggregates", async () => {
-      const a = await store.createConversation("agent-a", "model-a");
-      await new Promise((r) => setTimeout(r, 2));
-      const b = await store.createConversation("agent-b", "model-b");
+  describe("the keyed append across connections", () => {
+    it("answers with the stored turn when another connection wrote the key first", async () => {
+      const fs = require("node:fs") as typeof import("node:fs");
+      const os = require("node:os") as typeof import("node:os");
+      const path = require("node:path") as typeof import("node:path");
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "conversationstore-race-"));
+      const dbPath = path.join(dir, "events.db");
 
-      await store.addMessage(a.id, "request", [{ type: "user_prompt", content: "hi" }]);
-      await store.addMessage(a.id, "response", [{ type: "text", content: "hello" }], {
-        inputTokens: 10,
-        outputTokens: 5,
-      });
+      // A driver whose first read of a key finds nothing, as if another
+      // connection committed the key between that read and this insert.
+      let missed = false;
+      const racing = class {
+        private readonly _raw: InstanceType<typeof Database>;
+        constructor(p: string) {
+          this._raw = new Database(p);
+        }
+        prepare(text: string) {
+          const statement = this._raw.prepare(text);
+          if (!text.includes("append_key = ?")) return statement;
+          return {
+            all: (...args: unknown[]) => {
+              if (!missed) {
+                missed = true;
+                return [];
+              }
+              return statement.all(...args);
+            },
+          };
+        }
+        exec(text: string) {
+          return this._raw.exec(text);
+        }
+        close() {
+          this._raw.close();
+        }
+      } as never as typeof Database;
 
-      const summaries = await store.listConversations();
-      expect(summaries.map((s) => s.conversationId)).toEqual([b.id, a.id]);
+      const first = new SQLiteConversationStore({ path: dbPath, Database });
+      const conv = await first.createConversation("Agent", "model");
+      const turn = [{ kind: "request" as const, parts: [{ type: "text", content: "x" }] }];
+      const stored = await first.appendTurn(conv.id, turn, { key: "k" });
 
-      const summaryA = summaries.find((s) => s.conversationId === a.id);
-      expect(summaryA?.messageCount).toBe(2);
-      expect(summaryA?.tokenCount).toBe(15);
-      expect(summaryA?.status).toBe("active");
-      expect(summaryA?.lastMessageAt).toBeInstanceOf(Date);
-
-      const summaryB = summaries.find((s) => s.conversationId === b.id);
-      expect(summaryB?.messageCount).toBe(0);
-      expect(summaryB?.tokenCount).toBe(0);
-      expect(summaryB?.lastMessageAt).toBeUndefined();
-    });
-
-    it("honors limit", async () => {
-      await store.createConversation("agent-a", "model-a");
-      await store.createConversation("agent-b", "model-b");
-      const summaries = await store.listConversations(1);
-      expect(summaries).toHaveLength(1);
-    });
-
-    // Protocol-consistency pin vs `InMemoryConversationStore` (same test name
-    // in `conversation/__tests__/store.test.ts`): `limit ?? -1` previously
-    // let `listConversations(0)` fall through as a literal `LIMIT 0` (zero
-    // rows) — `??` only substitutes on null/undefined, not falsy `0` — while
-    // the in-memory store's `limit > 0` guard already treated `0` as "no
-    // cap". Both must agree.
-    it("treats limit 0 the same as omitted — returns all conversations", async () => {
-      await store.createConversation("agent-a", "model-a");
-      await store.createConversation("agent-b", "model-b");
-      expect(await store.listConversations(0)).toHaveLength(2);
-    });
-
-    it("returns an empty array when there are no conversations", async () => {
-      expect(await store.listConversations()).toEqual([]);
-    });
-  });
-
-  describe("ConversationStore protocol conformance", () => {
-    it("type-checks as ConversationStore and round-trips through the protocol surface", async () => {
-      const protocolStore: ConversationStore = store;
-      const conv = await protocolStore.createConversation("Agent", "model");
-      await protocolStore.addMessage(conv.id, "request", [{ type: "user_prompt", content: "hi" }]);
-      const msgs = await protocolStore.getMessages(conv.id);
-      expect(msgs).toHaveLength(1);
-      const list = await protocolStore.listConversations();
-      expect(list).toHaveLength(1);
+      const second = new SQLiteConversationStore({ path: dbPath, Database: racing });
+      const answered = await second.appendTurn(conv.id, turn, { key: "k" });
+      expect(missed).toBe(true);
+      expect(answered.map((m) => m.id)).toEqual(stored.map((m) => m.id));
+      await expect(
+        second.appendTurn(conv.id, [{ kind: "request", parts: [{ type: "text", content: "y" }] }], {
+          key: "k",
+        }),
+      ).rejects.toThrow(AppendConflictError);
+      expect(await first.getMessages(conv.id)).toHaveLength(1);
+      first.close();
+      second.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     });
   });
 
