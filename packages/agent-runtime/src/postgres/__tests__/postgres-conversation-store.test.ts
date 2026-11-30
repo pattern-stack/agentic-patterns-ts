@@ -25,9 +25,10 @@ import { SYSTEM_TENANT } from "../tenant.js";
 import { startPostgres } from "./postgres-harness.js";
 
 const pg = await startPostgres();
+// Ends every client, then stops the container (`postgres-harness.ts`).
 afterAll(async () => {
   await pg?.stop();
-});
+}, 60_000);
 
 const TENANT_B = "tenant-b";
 
